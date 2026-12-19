@@ -162,6 +162,63 @@ pub(super) async fn batchable_change(
     }))
 }
 
+/// What one turn of the queue does with due actions.
+pub(super) enum Step {
+    /// One action, the way [`super::apply_action`] carries it out.
+    Single(repo::actions::PendingAction),
+    /// Actions that all change the same labels, with their Gmail message
+    /// ids, for one messages.batchModify.
+    Batch {
+        items: Vec<(repo::actions::PendingAction, String)>,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+}
+
+/// Groups `items`, due actions with the change a batch would make for
+/// each, into steps in their order. Neighbours that change the same labels
+/// share a batch of at most `max_batch`; a batch of one is a single step.
+pub(super) fn group_steps(
+    items: Vec<(repo::actions::PendingAction, Option<LabelChange>)>,
+    max_batch: usize,
+) -> Vec<Step> {
+    type Open = (
+        Vec<(repo::actions::PendingAction, String)>,
+        Vec<String>,
+        Vec<String>,
+    );
+    fn close(open: &mut Option<Open>, steps: &mut Vec<Step>) {
+        if let Some((mut items, add, remove)) = open.take() {
+            steps.push(if items.len() == 1 {
+                Step::Single(items.remove(0).0)
+            } else {
+                Step::Batch { items, add, remove }
+            });
+        }
+    }
+    let mut steps = Vec::new();
+    let mut open: Option<Open> = None;
+    for (action, change) in items {
+        let Some(change) = change else {
+            close(&mut open, &mut steps);
+            steps.push(Step::Single(action));
+            continue;
+        };
+        let joins = open.as_ref().is_some_and(|(items, add, remove)| {
+            items.len() < max_batch && *add == change.add && *remove == change.remove
+        });
+        if !joins {
+            close(&mut open, &mut steps);
+            open = Some((Vec::new(), change.add, change.remove));
+        }
+        if let Some((items, _, _)) = open.as_mut() {
+            items.push((action, change.gm_msgid));
+        }
+    }
+    close(&mut open, &mut steps);
+    steps
+}
+
 impl GmailApi {
     /// Adds `add` and takes `remove` off every message of `ids`, Gmail's
     /// message ids, at most [`ACTION_BATCH_SIZE`] of them.

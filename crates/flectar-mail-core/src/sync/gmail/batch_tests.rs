@@ -238,3 +238,82 @@ async fn kinds_change_the_labels_apply_action_does() {
         );
     }
 }
+
+/// A queued action with id `id`, for grouping alone.
+fn action(id: i64) -> repo::actions::PendingAction {
+    repo::actions::PendingAction {
+        id,
+        account_id: 1,
+        kind: "trash".into(),
+        message_id: Some(id),
+        thread_id: Some(id),
+        payload: json!({"messageOnly": true}),
+        state: "pending".into(),
+        attempts: 0,
+        not_before: None,
+        created_at: id,
+    }
+}
+
+fn trash(id: i64) -> (repo::actions::PendingAction, Option<LabelChange>) {
+    (action(id), Some(change(&format!("m{id}"), &["TRASH"], &[])))
+}
+
+fn archive(id: i64) -> (repo::actions::PendingAction, Option<LabelChange>) {
+    (action(id), Some(change(&format!("m{id}"), &[], &["INBOX"])))
+}
+
+/// The ids of each step's actions, in order.
+fn shape(steps: &[Step]) -> Vec<Vec<i64>> {
+    steps
+        .iter()
+        .map(|step| match step {
+            Step::Single(action) => vec![action.id],
+            Step::Batch { items, .. } => items.iter().map(|(action, _)| action.id).collect(),
+        })
+        .collect()
+}
+
+#[test]
+fn consecutive_same_changes_form_one_batch() {
+    let steps = group_steps(vec![trash(1), trash(2), trash(3)], ACTION_BATCH_SIZE);
+    assert_eq!(shape(&steps), vec![vec![1, 2, 3]]);
+    let Step::Batch { items, add, remove } = &steps[0] else {
+        panic!("expected a batch");
+    };
+    assert_eq!(add, &strings(&["TRASH"]));
+    assert!(remove.is_empty());
+    let ids: Vec<&str> = items.iter().map(|(_, gm)| gm.as_str()).collect();
+    assert_eq!(ids, ["m1", "m2", "m3"]);
+}
+
+#[test]
+fn a_different_change_breaks_the_batch_in_order() {
+    let steps = group_steps(
+        vec![trash(1), trash(2), archive(3), trash(4)],
+        ACTION_BATCH_SIZE,
+    );
+    assert_eq!(shape(&steps), vec![vec![1, 2], vec![3], vec![4]]);
+}
+
+#[test]
+fn an_undo_after_a_trash_runs_after_it() {
+    // The user trashes m1, takes it back to the Inbox, then trashes m3.
+    let undo = (action(2), Some(change("m1", &["INBOX"], &[])));
+    let steps = group_steps(vec![trash(1), undo, trash(3)], ACTION_BATCH_SIZE);
+    assert_eq!(shape(&steps), vec![vec![1], vec![2], vec![3]]);
+    assert!(matches!(&steps[1], Step::Single(action) if action.id == 2));
+}
+
+#[test]
+fn actions_without_a_change_keep_their_place() {
+    let steps = group_steps(vec![trash(1), (action(2), None), trash(3)], ACTION_BATCH_SIZE);
+    assert_eq!(shape(&steps), vec![vec![1], vec![2], vec![3]]);
+    assert!(steps.iter().all(|step| matches!(step, Step::Single(_))));
+}
+
+#[test]
+fn batches_stop_at_their_size() {
+    let steps = group_steps((1..=5).map(trash).collect(), 2);
+    assert_eq!(shape(&steps), vec![vec![1, 2], vec![3, 4], vec![5]]);
+}
