@@ -41,6 +41,12 @@ pub(super) async fn batchable_change(
     if action.payload["noBatch"].as_bool() == Some(true) || !KINDS.contains(&action.kind.as_str()) {
         return Ok(None);
     }
+    // An action on a whole conversation goes alone, so it needs no read.
+    if action.payload["messageOnly"].as_bool() != Some(true)
+        && !matches!(action.kind.as_str(), "star" | "unstar")
+    {
+        return Ok(None);
+    }
     let Some(local_message_id) = action.message_id else {
         return Ok(None);
     };
@@ -92,10 +98,15 @@ pub(super) async fn batchable_change(
             remove.push("SPAM".into());
         }
         "add_label" | "remove_label" => {
-            let local_label_id = action.payload["labelId"]
-                .as_i64()
-                .ok_or_else(|| CoreError::Other("label action omitted labelId".into()))?;
-            let provider_id = provider_label_for_action(ctx, config, local_label_id).await?;
+            // A label Gmail doesn't know yet (its creation may wait ahead
+            // in the queue) goes alone, where apply_action reports it.
+            let Some(local_label_id) = action.payload["labelId"].as_i64() else {
+                return Ok(None);
+            };
+            let Ok(provider_id) = provider_label_for_action(ctx, config, local_label_id).await
+            else {
+                return Ok(None);
+            };
             if action.kind == "add_label" {
                 add.push(provider_id);
             } else {
@@ -219,65 +230,105 @@ pub(super) fn group_steps(
 }
 
 /// Sends a batch's label changes to Gmail and settles its actions by the
-/// answer (see [`finish_batch`]).
+/// answer (see [`finish_batch`]). False when the queue's turn must end.
 pub(super) async fn execute_batch(
     api: &GmailApi,
     items: Vec<(repo::actions::PendingAction, String)>,
     add: Vec<String>,
     remove: Vec<String>,
-) -> Result<()> {
-    let (actions, ids): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+) -> Result<bool> {
+    let mut actions = Vec::with_capacity(items.len());
+    let mut ids: Vec<String> = Vec::with_capacity(items.len());
+    for (action, gm_msgid) in items {
+        // Two actions on one message change it once.
+        if !ids.contains(&gm_msgid) {
+            ids.push(gm_msgid);
+        }
+        actions.push(action);
+    }
     let result = api.batch_modify(&ids, &add, &remove).await;
     finish_batch(&api.ctx, &actions, result).await
 }
 
-/// Settles a batch's claimed `actions` by Gmail's answer, `result`, as
-/// [`super::execute_claimed`] settles one action. A batch Gmail took is
-/// done. One Gmail asked to wait for waits as a whole, without spending a
-/// try, and the turn stops. One that needs a sign-in waits a minute. Any
-/// other failure may be one message's, so each action goes back to the
-/// queue marked `noBatch`, to go alone and fail, or not, on its own.
+/// How long a batch that couldn't reach Gmail waits before it goes again.
+const UNREACHED_BATCH_DELAY_MS: i64 = 30_000;
+/// How long a batch waits for the account to sign in again.
+const SIGN_IN_DELAY_MS: i64 = 60_000;
+
+/// Settles a batch's claimed `actions` by Gmail's answer, `result`, and
+/// says whether the queue's turn may go on.
+///
+/// - Gmail took it: every action is done.
+/// - Gmail asked to wait: the batch waits as Gmail said, and the turn ends
+///   with the error, as [`super::execute_claimed`] does.
+/// - Gmail couldn't be reached, or failed on its side, or the account must
+///   sign in again: the batch waits, a batch still, without spending a try,
+///   and the turn ends with the error.
+/// - Anything else may be one message's: each action goes back to the
+///   queue marked `noBatch`, to go alone and fail, or not, on its own. The
+///   turn ends, so nothing queued after them runs first.
 pub(super) async fn finish_batch(
     ctx: &SyncCtx,
     actions: &[repo::actions::PendingAction],
     result: Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
+    let ids: Vec<i64> = actions.iter().map(|action| action.id).collect();
     match result {
         Ok(()) => {
-            for action in actions {
-                let action_id = action.id;
-                ctx.db
-                    .write(move |conn| repo::actions::set_state(conn, action_id, "done", None))
-                    .await?;
+            let done = ids.clone();
+            ctx.db
+                .write(move |conn| {
+                    for id in done {
+                        repo::actions::set_state(conn, id, "done", None)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            for action_id in ids {
                 ctx.bus.emit(CoreEvent::ActionState {
                     action_id,
                     state: "done".into(),
                     error: None,
                 });
             }
-            Ok(())
+            Ok(true)
         }
         Err(error @ CoreError::RateLimited { .. }) => {
-            for action in actions {
-                crate::queue::defer_limited(ctx, action.id, &error).await?;
+            for id in ids {
+                crate::queue::defer_limited(ctx, id, &error).await?;
             }
             Err(error)
         }
-        Err(error @ (CoreError::NeedsReauth | CoreError::Auth(_))) => {
+        Err(
+            error @ (CoreError::Offline
+            | CoreError::Network(_)
+            | CoreError::ResponseTooLarge { .. }
+            | CoreError::NeedsReauth
+            | CoreError::Auth(_)),
+        ) => {
+            let signs_in = matches!(error, CoreError::NeedsReauth | CoreError::Auth(_));
+            let retry_at = now_ms()
+                + if signs_in {
+                    SIGN_IN_DELAY_MS
+                } else {
+                    UNREACHED_BATCH_DELAY_MS
+                };
             let message = error.to_string();
-            let ids: Vec<i64> = actions.iter().map(|action| action.id).collect();
             ctx.db
                 .write(move |conn| {
                     for id in ids {
-                        repo::actions::bump_attempt(conn, id, now_ms() + 60_000, &message)?;
+                        repo::actions::defer_offline(conn, id, retry_at, &message)?;
                     }
                     Ok(())
                 })
                 .await?;
-            Err(CoreError::NeedsReauth)
+            Err(if signs_in {
+                CoreError::NeedsReauth
+            } else {
+                error
+            })
         }
-        Err(error) => {
-            let message = error.to_string();
+        Err(_) => {
             let alone: Vec<(i64, Value)> = actions
                 .iter()
                 .map(|action| {
@@ -290,12 +341,13 @@ pub(super) async fn finish_batch(
                 .write(move |conn| {
                     for (id, payload) in alone {
                         repo::actions::set_payload(conn, id, &payload)?;
-                        repo::actions::set_state(conn, id, "pending", Some(&message))?;
+                        // Not tried alone yet: no error of its own.
+                        repo::actions::set_state(conn, id, "pending", None)?;
                     }
                     Ok(())
                 })
                 .await?;
-            Ok(())
+            Ok(false)
         }
     }
 }

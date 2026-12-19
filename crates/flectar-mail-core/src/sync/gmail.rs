@@ -5425,27 +5425,41 @@ async fn execute_actions(api: &GmailApi, send_rx: &mut mpsc::Receiver<()>) -> Re
         .await?;
     let mut items = Vec::with_capacity(actions.len());
     for action in actions {
-        let change = batch::batchable_change(&api.ctx, &api.account, &action).await?;
+        // A batch is only quicker: whatever stops one sends the action alone.
+        let change = batch::batchable_change(&api.ctx, &api.account, &action)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(account_id, %error, "Gmail batch: sending an action alone");
+                None
+            });
         items.push((action, change));
     }
     // Even the last action in a full batch can be a long upload. Bound
     // the sends that run alongside the batch separately so sync gets a turn.
     let mut extra_sends = LIMIT;
-    let mut singles = 0;
-    for step in batch::group_steps(items, batch::ACTION_BATCH_SIZE) {
+    // Each step is one request, a batch's as much as a single action's.
+    let steps = batch::group_steps(items, batch::ACTION_BATCH_SIZE);
+    for step in steps.into_iter().take(LIMIT as usize) {
         if extra_sends == 0 {
             break;
         }
         let action = match step {
             batch::Step::Batch { items, add, remove } => {
-                let mut claimed = Vec::with_capacity(items.len());
-                for (action, gm_msgid) in items {
-                    if let Some(action) = db.write(move |conn| claim_action(conn, action)).await? {
-                        claimed.push((action, gm_msgid));
-                    }
-                }
+                let mut claimed = db
+                    .write(move |conn| {
+                        let mut claimed = Vec::with_capacity(items.len());
+                        for (action, gm_msgid) in items {
+                            if repo::actions::try_claim(conn, action.id)? {
+                                claimed.push((action, gm_msgid));
+                            }
+                        }
+                        Ok(claimed)
+                    })
+                    .await?;
                 if claimed.len() > 1 {
-                    batch::execute_batch(api, claimed, add, remove).await?;
+                    if !batch::execute_batch(api, claimed, add, remove).await? {
+                        break;
+                    }
                 } else if let Some((action, _)) = claimed.pop() {
                     execute_claimed(api, action).await?;
                 }
@@ -5453,10 +5467,6 @@ async fn execute_actions(api: &GmailApi, send_rx: &mut mpsc::Receiver<()>) -> Re
             }
             batch::Step::Single(action) => action,
         };
-        if singles == LIMIT {
-            break;
-        }
-        singles += 1;
         let Some(action) = db.write(move |conn| claim_action(conn, action)).await? else {
             continue;
         };

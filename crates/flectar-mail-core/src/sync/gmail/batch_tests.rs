@@ -397,7 +397,7 @@ async fn stored_actions(
 async fn a_batch_gmail_took_is_done() {
     let (_dir, ctx, _config) = gmail_account().await;
     let actions = claimed_three(&ctx).await;
-    finish_batch(&ctx, &actions, Ok(())).await.unwrap();
+    assert!(finish_batch(&ctx, &actions, Ok(())).await.unwrap());
     for action in stored_actions(&ctx, &actions).await {
         assert_eq!(action.state, "done");
     }
@@ -431,29 +431,51 @@ async fn a_batch_gmail_slowed_waits_without_spending_a_try() {
 async fn a_rejected_batch_goes_one_by_one() {
     let (_dir, ctx, _config) = gmail_account().await;
     let actions = claimed_three(&ctx).await;
-    finish_batch(
+    let go_on = finish_batch(
         &ctx,
         &actions,
         Err(CoreError::Other("Gmail 400 Bad Request: Invalid id".into())),
     )
     .await
     .unwrap();
+    assert!(!go_on, "the turn ends, so nothing queued later goes first");
     for action in stored_actions(&ctx, &actions).await {
         assert_eq!(action.state, "pending");
         assert_eq!(action.payload["noBatch"], true);
         assert_eq!(action.payload["messageOnly"], true);
     }
+    // Not tried alone yet, so whoever waits for them still waits.
+    let ids: Vec<i64> = actions.iter().map(|action| action.id).collect();
+    let errors: Vec<Option<String>> = ctx
+        .db
+        .read(move |conn| {
+            ids.iter()
+                .map(|id| {
+                    Ok(conn.query_row(
+                        "SELECT last_error FROM pending_actions WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )?)
+                })
+                .collect()
+        })
+        .await
+        .unwrap();
+    assert_eq!(errors, vec![None, None, None]);
 }
 
 #[tokio::test]
 async fn a_batch_that_needs_sign_in_waits_a_minute() {
     let (_dir, ctx, _config) = gmail_account().await;
     let actions = claimed_three(&ctx).await;
+    let before = now_ms();
     let result = finish_batch(&ctx, &actions, Err(CoreError::NeedsReauth)).await;
     assert!(matches!(result, Err(CoreError::NeedsReauth)));
     for action in stored_actions(&ctx, &actions).await {
         assert_eq!(action.state, "pending");
-        assert_eq!(action.attempts, 1);
+        // Signing in again is the user's to do, not the actions' fault.
+        assert_eq!(action.attempts, 0);
+        assert!(action.not_before.unwrap() >= before + 59_000);
     }
 }
 
@@ -517,4 +539,180 @@ async fn a_rejected_batch_is_left_to_go_one_by_one() {
         assert_eq!(action.state, "pending");
         assert_eq!(action.payload["noBatch"], true);
     }
+}
+
+#[tokio::test]
+async fn a_batch_cut_off_stays_a_batch_and_waits() {
+    for error in [
+        CoreError::Offline,
+        CoreError::Network("Gmail 503 Service Unavailable: try later".into()),
+    ] {
+        let (_dir, ctx, _config) = gmail_account().await;
+        let actions = claimed_three(&ctx).await;
+        let before = now_ms();
+        let result = finish_batch(&ctx, &actions, Err(error)).await;
+        assert!(
+            matches!(result, Err(CoreError::Offline | CoreError::Network(_))),
+            "{result:?}"
+        );
+        for action in stored_actions(&ctx, &actions).await {
+            assert_eq!(action.state, "pending");
+            assert_eq!(action.payload.get("noBatch"), None);
+            assert!(action.not_before.unwrap() > before);
+        }
+    }
+}
+
+/// A label of the account, which Gmail doesn't know yet.
+async fn new_label(ctx: &SyncCtx) -> i64 {
+    ctx.db
+        .write(|conn| Ok(repo::labels::save(conn, None, "Deals", "#e0708a", 0, Some(1))?.id))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_label_gmail_does_not_know_yet_is_left_alone() {
+    let (_dir, ctx, config) = gmail_account().await;
+    let message = stored(&ctx, &config, "m1", &["INBOX"]).await;
+    let label_id = new_label(&ctx).await;
+    let payload = json!({"labelId": label_id, "messageOnly": true});
+    let action = queued(&ctx, "add_label", message, payload).await;
+    assert_eq!(
+        batchable_change(&ctx, &config, &action).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_label_action_without_its_label_is_left_alone() {
+    let (_dir, ctx, config) = gmail_account().await;
+    let message = stored(&ctx, &config, "m1", &["INBOX"]).await;
+    let action = queued(&ctx, "add_label", message, json!({"messageOnly": true})).await;
+    assert_eq!(
+        batchable_change(&ctx, &config, &action).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_conversations_label_is_left_alone() {
+    let (_dir, ctx, config) = gmail_account().await;
+    let message = stored(&ctx, &config, "m1", &["INBOX"]).await;
+    ctx.db
+        .write(|conn| {
+            conn.execute(
+                "INSERT INTO gmail_labels (account_id, provider_id, name) VALUES (1, 'Label_9', 'Deals')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let label_id = new_label(&ctx).await;
+    let action = queued(&ctx, "add_label", message, json!({"labelId": label_id})).await;
+    assert_eq!(
+        batchable_change(&ctx, &config, &action).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_batch_ends_the_turn() {
+    let (_dir, ctx, config) = signed_in_account().await;
+    let actions = three_trashed(&ctx, &config).await;
+    // The user then archives m1's conversation, which goes alone.
+    let m1 = (
+        actions[0].message_id.unwrap(),
+        actions[0].thread_id.unwrap(),
+    );
+    let later = queued(&ctx, "archive", m1, json!({})).await;
+    let body = r#"{"error":{"message":"Invalid id","errors":[{"reason":"invalidArgument"}]}}"#;
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (origin, _taken) = fake_gmail(vec![response]).await;
+    let api = GmailApi::new(ctx.clone(), config)
+        .unwrap()
+        .with_batch_base(&origin);
+    let (_tx, mut rx) = mpsc::channel(1);
+    assert!(execute_actions(&api, &mut rx).await.unwrap());
+    let later = &stored_actions(&ctx, &[later]).await[0];
+    assert_eq!(later.state, "pending");
+    assert_eq!(later.attempts, 0);
+}
+
+#[tokio::test]
+async fn a_turn_sends_at_most_twenty_requests() {
+    let (_dir, ctx, config) = signed_in_account().await;
+    // Pairs that change different labels from their neighbours: 21 batches.
+    let mut actions = Vec::new();
+    for pair in 0..21 {
+        let kind = if pair % 2 == 0 { "trash" } else { "archive" };
+        for half in 0..2 {
+            let message = stored(&ctx, &config, &format!("m{pair}-{half}"), &["INBOX"]).await;
+            actions.push(queued(&ctx, kind, message, json!({"messageOnly": true})).await);
+        }
+    }
+    let (origin, taken) = fake_gmail(vec![OK_EMPTY.to_owned(); 21]).await;
+    let api = GmailApi::new(ctx.clone(), config)
+        .unwrap()
+        .with_batch_base(&origin);
+    let (_tx, mut rx) = mpsc::channel(1);
+    assert!(execute_actions(&api, &mut rx).await.unwrap());
+    assert_eq!(taken.lock().unwrap().len(), 20);
+    for action in stored_actions(&ctx, &actions[40..]).await {
+        assert_eq!(action.state, "pending");
+    }
+}
+
+#[tokio::test]
+async fn a_message_twice_in_a_batch_goes_to_gmail_once() {
+    let (_dir, ctx, config) = signed_in_account().await;
+    let m1 = stored(&ctx, &config, "m1", &["INBOX"]).await;
+    let m2 = stored(&ctx, &config, "m2", &["INBOX"]).await;
+    let only = json!({"messageOnly": true});
+    let actions = vec![
+        queued(&ctx, "trash", m1, only.clone()).await,
+        queued(&ctx, "trash", m1, only.clone()).await,
+        queued(&ctx, "trash", m2, only).await,
+    ];
+    let (origin, taken) = fake_gmail(vec![OK_EMPTY.to_owned()]).await;
+    let api = GmailApi::new(ctx.clone(), config)
+        .unwrap()
+        .with_batch_base(&origin);
+    let (_tx, mut rx) = mpsc::channel(1);
+    assert!(!execute_actions(&api, &mut rx).await.unwrap());
+    let body: Value = serde_json::from_str(&taken.lock().unwrap()[0].1).unwrap();
+    assert_eq!(body["ids"], json!(["m1", "m2"]));
+    for action in stored_actions(&ctx, &actions).await {
+        assert_eq!(action.state, "done");
+    }
+}
+
+#[tokio::test]
+async fn undoing_a_label_that_went_alone_may_batch_again() {
+    let (_dir, ctx, config) = gmail_account().await;
+    let message = stored(&ctx, &config, "m1", &["INBOX"]).await;
+    let label_id = new_label(&ctx).await;
+    let payload = json!({"labelId": label_id, "messageOnly": true, "noBatch": true});
+    let action = queued(&ctx, "add_label", message, payload).await;
+    let inverse = ctx
+        .db
+        .write(move |conn| {
+            repo::actions::set_state(conn, action.id, "done", None)?;
+            crate::revert_action(conn, &action)?;
+            Ok(conn.query_row(
+                "SELECT payload FROM pending_actions WHERE kind = 'remove_label'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let inverse: Value = serde_json::from_str(&inverse).unwrap();
+    assert_eq!(inverse["messageOnly"], true);
+    assert_eq!(inverse.get("noBatch"), None);
 }

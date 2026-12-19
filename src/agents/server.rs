@@ -1482,16 +1482,37 @@ fn limit_changes(
             }
         }
     }
-    let allowed = limiter
-        .lock()
-        .map_err(|_| (0, CHANGES_PER_MINUTE))
-        .and_then(|mut limiter| limiter.allow_changes(Instant::now(), &wanted));
-    allowed.map_err(|(account_id, per_minute)| {
-        Failure::Failed(format!(
+    let Ok(mut limiter) = limiter.lock() else {
+        return Err(Failure::Failed(
+            "Flectar Mail can't count changes now. Wait a minute, then try again.".into(),
+        ));
+    };
+    limiter
+        .allow_changes(Instant::now(), &wanted)
+        .map_err(|(account_id, per_minute)| {
+            let count = wanted
+                .iter()
+                .find(|(id, _, _)| *id == account_id)
+                .map_or(0, |(_, count, _)| *count);
+            Failure::Failed(change_refusal(account_id, per_minute, count))
+        })
+}
+
+/// Why `count` messages of account `account_id`, which takes `per_minute`
+/// changes a minute, can't change now: a call bigger than the minute's
+/// allowance never can, so it's told to pass fewer rather than to wait.
+fn change_refusal(account_id: i64, per_minute: usize, count: usize) -> String {
+    if count > per_minute {
+        format!(
+            "Agents can change {per_minute} messages a minute in account {account_id}, so pass \
+             at most {per_minute} of its messages in one call."
+        )
+    } else {
+        format!(
             "Agents can change {per_minute} messages a minute in account {account_id}. Wait a \
              minute, then try again."
-        ))
-    })
+        )
+    }
 }
 
 /// The account all of `messages` are in, if they're in one.
@@ -2102,6 +2123,23 @@ mod tests {
         assert_eq!(changes_per_minute(MailProtocol::Gmail), 1000);
         assert_eq!(changes_per_minute(MailProtocol::Imap), 100);
         assert_eq!(changes_per_minute(MailProtocol::Jmap), 100);
+    }
+
+    #[test]
+    fn a_call_too_big_for_its_account_is_told_to_send_fewer() {
+        assert_eq!(
+            change_refusal(7, 100, 500),
+            "Agents can change 100 messages a minute in account 7, so pass at most 100 of its \
+             messages in one call."
+        );
+    }
+
+    #[test]
+    fn a_call_over_the_minutes_allowance_is_told_to_wait() {
+        assert_eq!(
+            change_refusal(7, 100, 40),
+            "Agents can change 100 messages a minute in account 7. Wait a minute, then try again."
+        );
     }
 
     #[test]

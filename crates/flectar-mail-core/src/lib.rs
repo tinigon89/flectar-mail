@@ -18662,13 +18662,19 @@ fn revert_action(
                 if !was_pending {
                     // Remote already got the keyword; enqueue the inverse push.
                     let inverse = if was_add { "remove_label" } else { "add_label" };
+                    // A failed Gmail batch that sent the action alone doesn't
+                    // keep its inverse out of the next one.
+                    let mut payload = action.payload.clone();
+                    if let Some(fields) = payload.as_object_mut() {
+                        fields.remove("noBatch");
+                    }
                     repo::actions::enqueue(
                         &tx,
                         action.account_id,
                         inverse,
                         Some(mid),
                         thread_id,
-                        &action.payload,
+                        &payload,
                         None,
                     )?;
                 }
