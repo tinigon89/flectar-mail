@@ -113,3 +113,128 @@ async fn a_batch_gmail_slows_down_is_rate_limited() {
         other => panic!("expected RateLimited, got {other:?}"),
     }
 }
+
+/// Stores Gmail's message `gm` with `labels`, in a conversation of its
+/// own, and gives its local message and conversation ids.
+async fn stored(ctx: &SyncCtx, config: &AccountConfig, gm: &str, labels: &[&str]) -> (i64, i64) {
+    let resource = json!({
+        "id": gm, "threadId": format!("thread-{gm}"),
+        "labelIds": labels, "internalDate": now_ms().to_string(),
+        "sizeEstimate": 100, "snippet": "Sale",
+        "payload": {"headers": [
+            {"name": "From", "value": "Shop <ads@shop.test>"},
+            {"name": "To", "value": "me@test.dev"},
+            {"name": "Subject", "value": "Sale"},
+            {"name": "Message-ID", "value": format!("<{gm}@shop.test>")},
+        ]}
+    });
+    store_resources(ctx, config, &[resource], None, false, false, None, Arrivals::None)
+        .await
+        .unwrap();
+    let gm = gm.to_owned();
+    ctx.db
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT id, thread_id FROM messages WHERE gm_msgid = ?1",
+                [&gm],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+/// Queues an action of `kind` on `message`, as `(message_id, thread_id)`.
+async fn queued(
+    ctx: &SyncCtx,
+    kind: &str,
+    message: (i64, i64),
+    payload: Value,
+) -> repo::actions::PendingAction {
+    let kind = kind.to_owned();
+    ctx.db
+        .write(move |conn| {
+            let id = repo::actions::enqueue(
+                conn,
+                1,
+                &kind,
+                Some(message.0),
+                Some(message.1),
+                &payload,
+                None,
+            )?;
+            Ok(repo::actions::get(conn, id)?.unwrap())
+        })
+        .await
+        .unwrap()
+}
+
+fn change(gm: &str, add: &[&str], remove: &[&str]) -> LabelChange {
+    LabelChange {
+        gm_msgid: gm.to_owned(),
+        add: strings(add),
+        remove: strings(remove),
+    }
+}
+
+#[tokio::test]
+async fn one_messages_trash_becomes_the_trash_label() {
+    let (_dir, ctx, config) = gmail_account().await;
+    let message = stored(&ctx, &config, "m1", &["INBOX"]).await;
+    let action = queued(&ctx, "trash", message, json!({"messageOnly": true})).await;
+    assert_eq!(
+        batchable_change(&ctx, &config, &action).await.unwrap(),
+        Some(change("m1", &["TRASH"], &[]))
+    );
+}
+
+#[tokio::test]
+async fn a_conversations_trash_is_left_alone() {
+    let (_dir, ctx, config) = gmail_account().await;
+    let message = stored(&ctx, &config, "m1", &["INBOX"]).await;
+    let action = queued(&ctx, "trash", message, json!({})).await;
+    assert_eq!(batchable_change(&ctx, &config, &action).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn drafts_are_left_alone() {
+    let (_dir, ctx, config) = gmail_account().await;
+    let message = stored(&ctx, &config, "d1", &["DRAFT"]).await;
+    let action = queued(&ctx, "trash", message, json!({"messageOnly": true})).await;
+    assert_eq!(batchable_change(&ctx, &config, &action).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_message_marked_no_batch_is_left_alone() {
+    let (_dir, ctx, config) = gmail_account().await;
+    let message = stored(&ctx, &config, "m1", &["INBOX"]).await;
+    let payload = json!({"messageOnly": true, "noBatch": true});
+    let action = queued(&ctx, "trash", message, payload).await;
+    assert_eq!(batchable_change(&ctx, &config, &action).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn kinds_change_the_labels_apply_action_does() {
+    let (_dir, ctx, config) = gmail_account().await;
+    let message = stored(&ctx, &config, "m1", &["INBOX", "UNREAD"]).await;
+    let cases: &[(&str, Value, Option<(&[&str], &[&str])>)] = &[
+        ("mark_read", json!({}), Some((&[], &["UNREAD"]))),
+        ("archive", json!({}), Some((&[], &["INBOX"]))),
+        ("spam", json!({}), Some((&["SPAM"], &["INBOX", "TRASH"]))),
+        ("not_spam", json!({}), Some((&["INBOX"], &["SPAM"]))),
+        ("move", json!({"targetFolderId": 3}), Some((&[], &["INBOX"]))),
+        ("move", json!({"targetFolderId": 2}), Some((&["SPAM"], &["INBOX"]))),
+        ("send", json!({"draftId": 9}), None),
+    ];
+    for (kind, payload, expected) in cases {
+        let mut payload = payload.clone();
+        payload["messageOnly"] = json!(true);
+        let action = queued(&ctx, kind, message, payload.clone()).await;
+        let expected = expected.map(|(add, remove)| change("m1", add, remove));
+        assert_eq!(
+            batchable_change(&ctx, &config, &action).await.unwrap(),
+            expected,
+            "{kind} {payload}"
+        );
+    }
+}
