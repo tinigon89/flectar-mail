@@ -41,7 +41,11 @@ async fn fake_gmail(responses: Vec<String>) -> (String, Taken) {
                 request_line.trim().to_owned(),
                 String::from_utf8(body).unwrap(),
             ));
-            stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
         }
     });
     (origin, taken)
@@ -128,9 +132,18 @@ async fn stored(ctx: &SyncCtx, config: &AccountConfig, gm: &str, labels: &[&str]
             {"name": "Message-ID", "value": format!("<{gm}@shop.test>")},
         ]}
     });
-    store_resources(ctx, config, &[resource], None, false, false, None, Arrivals::None)
-        .await
-        .unwrap();
+    store_resources(
+        ctx,
+        config,
+        &[resource],
+        None,
+        false,
+        false,
+        None,
+        Arrivals::None,
+    )
+    .await
+    .unwrap();
     let gm = gm.to_owned();
     ctx.db
         .read(move |conn| {
@@ -193,7 +206,10 @@ async fn a_conversations_trash_is_left_alone() {
     let (_dir, ctx, config) = gmail_account().await;
     let message = stored(&ctx, &config, "m1", &["INBOX"]).await;
     let action = queued(&ctx, "trash", message, json!({})).await;
-    assert_eq!(batchable_change(&ctx, &config, &action).await.unwrap(), None);
+    assert_eq!(
+        batchable_change(&ctx, &config, &action).await.unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -201,7 +217,10 @@ async fn drafts_are_left_alone() {
     let (_dir, ctx, config) = gmail_account().await;
     let message = stored(&ctx, &config, "d1", &["DRAFT"]).await;
     let action = queued(&ctx, "trash", message, json!({"messageOnly": true})).await;
-    assert_eq!(batchable_change(&ctx, &config, &action).await.unwrap(), None);
+    assert_eq!(
+        batchable_change(&ctx, &config, &action).await.unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -210,7 +229,10 @@ async fn a_message_marked_no_batch_is_left_alone() {
     let message = stored(&ctx, &config, "m1", &["INBOX"]).await;
     let payload = json!({"messageOnly": true, "noBatch": true});
     let action = queued(&ctx, "trash", message, payload).await;
-    assert_eq!(batchable_change(&ctx, &config, &action).await.unwrap(), None);
+    assert_eq!(
+        batchable_change(&ctx, &config, &action).await.unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -222,8 +244,16 @@ async fn kinds_change_the_labels_apply_action_does() {
         ("archive", json!({}), Some((&[], &["INBOX"]))),
         ("spam", json!({}), Some((&["SPAM"], &["INBOX", "TRASH"]))),
         ("not_spam", json!({}), Some((&["INBOX"], &["SPAM"]))),
-        ("move", json!({"targetFolderId": 3}), Some((&[], &["INBOX"]))),
-        ("move", json!({"targetFolderId": 2}), Some((&["SPAM"], &["INBOX"]))),
+        (
+            "move",
+            json!({"targetFolderId": 3}),
+            Some((&[], &["INBOX"])),
+        ),
+        (
+            "move",
+            json!({"targetFolderId": 2}),
+            Some((&["SPAM"], &["INBOX"])),
+        ),
         ("send", json!({"draftId": 9}), None),
     ];
     for (kind, payload, expected) in cases {
@@ -307,7 +337,10 @@ fn an_undo_after_a_trash_runs_after_it() {
 
 #[test]
 fn actions_without_a_change_keep_their_place() {
-    let steps = group_steps(vec![trash(1), (action(2), None), trash(3)], ACTION_BATCH_SIZE);
+    let steps = group_steps(
+        vec![trash(1), (action(2), None), trash(3)],
+        ACTION_BATCH_SIZE,
+    );
     assert_eq!(shape(&steps), vec![vec![1], vec![2], vec![3]]);
     assert!(steps.iter().all(|step| matches!(step, Step::Single(_))));
 }
@@ -446,7 +479,11 @@ async fn queued_trash_goes_to_gmail_in_one_request() {
     assert!(!remaining);
     let taken = taken.lock().unwrap().clone();
     assert_eq!(taken.len(), 1);
-    assert!(taken[0].0.contains("/messages/batchModify"), "{}", taken[0].0);
+    assert!(
+        taken[0].0.contains("/messages/batchModify"),
+        "{}",
+        taken[0].0
+    );
     let body: Value = serde_json::from_str(&taken[0].1).unwrap();
     assert_eq!(body["ids"], json!(["m1", "m2", "m3"]));
     assert_eq!(body["addLabelIds"], json!(["TRASH"]));

@@ -38,8 +38,7 @@ pub(super) async fn batchable_change(
         "remove_label",
         "move",
     ];
-    if action.payload["noBatch"].as_bool() == Some(true) || !KINDS.contains(&action.kind.as_str())
-    {
+    if action.payload["noBatch"].as_bool() == Some(true) || !KINDS.contains(&action.kind.as_str()) {
         return Ok(None);
     }
     let Some(local_message_id) = action.message_id else {
