@@ -23,6 +23,8 @@ pub(crate) const MAX_SUBJECT_CHARS: usize = 998;
 pub(crate) const MAX_DRAFT_CHARS: usize = 100_000;
 /// The longest path or name of a file that a tool takes.
 pub(crate) const MAX_PATH_CHARS: usize = 1024;
+/// The most messages one call marks, moves or labels.
+pub(crate) const MAX_CHANGED_MESSAGES: usize = 500;
 /// What the draft tools tell agents about the files they can attach.
 const ATTACH_RULES: &str = "Only works when the user lets agents attach files. Links, hidden \
 files, files in hidden folders, and the files of Flectar Mail and of the system are refused.";
@@ -413,7 +415,7 @@ fn message_ids() -> Value {
         "type": "array",
         "items": { "type": "integer" },
         "minItems": 1,
-        "maxItems": 100,
+        "maxItems": MAX_CHANGED_MESSAGES,
         "description": "Ids from list_messages, search_messages or read_conversation.",
     })
 }
@@ -505,6 +507,12 @@ fn list_events() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_ids_take_as_many_as_a_call_may_change() {
+        assert_eq!(MAX_CHANGED_MESSAGES, 500);
+        assert_eq!(message_ids()["maxItems"], MAX_CHANGED_MESSAGES);
+    }
 
     #[test]
     fn every_tool_has_an_object_schema_and_a_unique_name() {

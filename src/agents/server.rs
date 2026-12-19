@@ -10,7 +10,8 @@ use super::{
     endpoint,
     protocol::{self, Request, Response},
     tools::{
-        MAX_DRAFT_CHARS, MAX_PATH_CHARS, MAX_RECIPIENT_CHARS, MAX_RECIPIENTS, MAX_SUBJECT_CHARS,
+        MAX_CHANGED_MESSAGES, MAX_DRAFT_CHARS, MAX_PATH_CHARS, MAX_RECIPIENT_CHARS, MAX_RECIPIENTS,
+        MAX_SUBJECT_CHARS,
     },
 };
 use flectar_mail_core::{
@@ -27,7 +28,7 @@ use flectar_mail_core::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasher, Hasher},
     io,
     path::Path,
@@ -48,11 +49,22 @@ const MAX_MESSAGE_CHARS: usize = 20_000;
 const MAX_CONVERSATION_CHARS: usize = 40_000;
 /// The most of an event's description an agent gets.
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
-/// Messages all agents together may change in a minute, as the strictest
-/// mail apps that let agents organize mail allow.
+/// Messages all agents together may change in a minute in one account that
+/// isn't Gmail, as the strictest mail apps that let agents organize mail
+/// allow. Those servers take each message's change as a request of its own.
 const CHANGES_PER_MINUTE: usize = 100;
-/// The most messages one call changes.
-const MAX_CHANGED_MESSAGES: usize = 100;
+/// Messages all agents together may change in a minute in one Gmail
+/// account, whose queue sends a thousand changes as one batchModify.
+const GMAIL_CHANGES_PER_MINUTE: usize = 1000;
+
+/// What all agents together may change in a minute in an account that
+/// uses `protocol`.
+fn changes_per_minute(protocol: MailProtocol) -> usize {
+    match protocol {
+        MailProtocol::Gmail => GMAIL_CHANGES_PER_MINUTE,
+        _ => CHANGES_PER_MINUTE,
+    }
+}
 
 const ACCESS_OFF: &str =
     "Agent access is off. The user can turn it on in Flectar Mail, in Settings, AI agents.";
@@ -124,7 +136,8 @@ impl Drop for AgentServer {
 #[derive(Default)]
 struct RateLimiter {
     calls: VecDeque<Instant>,
-    changes: VecDeque<(Instant, usize)>,
+    /// Changed messages in the last minute, by account.
+    changes: HashMap<i64, VecDeque<(Instant, usize)>>,
 }
 
 impl RateLimiter {
@@ -143,21 +156,34 @@ impl RateLimiter {
         true
     }
 
-    /// Whether `count` more messages may change now, counting them if so.
-    fn allow_changes(&mut self, now: Instant, count: usize) -> bool {
-        while self
-            .changes
-            .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60))
-        {
-            self.changes.pop_front();
+    /// Whether the messages in `wanted`, as `(account_id, count,
+    /// per_minute)`, may change now. They count only if every account has
+    /// room; else the first account without it comes back with its limit.
+    fn allow_changes(
+        &mut self,
+        now: Instant,
+        wanted: &[(i64, usize, usize)],
+    ) -> Result<(), (i64, usize)> {
+        for &(account_id, count, per_minute) in wanted {
+            let changes = self.changes.entry(account_id).or_default();
+            while changes
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60))
+            {
+                changes.pop_front();
+            }
+            let recent: usize = changes.iter().map(|(_, count)| count).sum();
+            if recent + count > per_minute {
+                return Err((account_id, per_minute));
+            }
         }
-        let recent: usize = self.changes.iter().map(|(_, count)| count).sum();
-        if recent + count > CHANGES_PER_MINUTE {
-            return false;
+        for &(account_id, count, _) in wanted {
+            self.changes
+                .entry(account_id)
+                .or_default()
+                .push_back((now, count));
         }
-        self.changes.push_back((now, count));
-        true
+        Ok(())
     }
 }
 
@@ -1432,20 +1458,40 @@ async fn messages_to_change(
     Ok(messages)
 }
 
-/// Counts `count` changed messages against the minute's allowance.
-fn limit_changes(limiter: &Mutex<RateLimiter>, count: usize) -> Result<(), Failure> {
+/// Counts `messages` against the minute's allowance of each account they
+/// are in, or changes nothing when one account has no room for its share.
+fn limit_changes(
+    limiter: &Mutex<RateLimiter>,
+    scope: &Scope,
+    messages: &[MessageDetail],
+) -> Result<(), Failure> {
+    let mut wanted: Vec<(i64, usize, usize)> = Vec::new();
+    for message in messages {
+        match wanted
+            .iter_mut()
+            .find(|(account_id, _, _)| *account_id == message.account_id)
+        {
+            Some((_, count, _)) => *count += 1,
+            None => {
+                let per_minute = scope
+                    .account(message.account_id)
+                    .map_or(CHANGES_PER_MINUTE, |account| {
+                        changes_per_minute(account.protocol)
+                    });
+                wanted.push((message.account_id, 1, per_minute));
+            }
+        }
+    }
     let allowed = limiter
         .lock()
-        .map(|mut limiter| limiter.allow_changes(Instant::now(), count))
-        .unwrap_or(false);
-    if allowed {
-        Ok(())
-    } else {
-        Err(Failure::Failed(format!(
-            "Agents can change {CHANGES_PER_MINUTE} messages a minute. Wait a minute, then try \
-             again."
-        )))
-    }
+        .map_err(|_| (0, CHANGES_PER_MINUTE))
+        .and_then(|mut limiter| limiter.allow_changes(Instant::now(), &wanted));
+    allowed.map_err(|(account_id, per_minute)| {
+        Failure::Failed(format!(
+            "Agents can change {per_minute} messages a minute in account {account_id}. Wait a \
+             minute, then try again."
+        ))
+    })
 }
 
 /// The account all of `messages` are in, if they're in one.
@@ -1481,7 +1527,7 @@ async fn mark_messages(
         return Err(Failure::Failed("Pass read, flagged or both.".into()));
     }
     let messages = messages_to_change(core, scope, arguments, false).await?;
-    limit_changes(limiter, messages.len())?;
+    limit_changes(limiter, scope, &messages)?;
     let ids = messages
         .iter()
         .map(|message| message.id)
@@ -1576,7 +1622,7 @@ async fn move_messages(
             ));
         }
     };
-    limit_changes(limiter, messages.len())?;
+    limit_changes(limiter, scope, &messages)?;
     let ids = messages
         .iter()
         .map(|message| message.id)
@@ -1650,7 +1696,7 @@ async fn label_messages(
             )));
         }
     }
-    limit_changes(limiter, messages.len())?;
+    limit_changes(limiter, scope, &messages)?;
     let ids = messages
         .iter()
         .map(|message| message.id)
@@ -2016,12 +2062,55 @@ mod tests {
     fn agents_change_a_limited_number_of_messages_a_minute() {
         let mut limiter = RateLimiter::default();
         let start = Instant::now();
-        assert!(limiter.allow_changes(start, 60));
-        assert!(limiter.allow_changes(start, CHANGES_PER_MINUTE - 60));
-        assert!(!limiter.allow_changes(start + Duration::from_secs(30), 1));
+        assert!(limiter.allow_changes(start, &[(1, 60, 100)]).is_ok());
+        assert!(limiter.allow_changes(start, &[(1, 40, 100)]).is_ok());
+        assert_eq!(
+            limiter.allow_changes(start + Duration::from_secs(30), &[(1, 1, 100)]),
+            Err((1, 100))
+        );
         // Calls are counted apart from changes.
         assert!(limiter.allow(start + Duration::from_secs(30)));
-        assert!(limiter.allow_changes(start + Duration::from_secs(60), CHANGES_PER_MINUTE));
+        assert!(
+            limiter
+                .allow_changes(start + Duration::from_secs(60), &[(1, 100, 100)])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn each_account_counts_its_own_changes() {
+        let mut limiter = RateLimiter::default();
+        let now = Instant::now();
+        assert!(limiter.allow_changes(now, &[(1, 100, 100)]).is_ok());
+        assert!(limiter.allow_changes(now, &[(2, 1000, 1000)]).is_ok());
+        assert_eq!(limiter.allow_changes(now, &[(2, 1, 1000)]), Err((2, 1000)));
+    }
+
+    #[test]
+    fn a_call_over_one_accounts_limit_changes_nothing() {
+        let mut limiter = RateLimiter::default();
+        let now = Instant::now();
+        assert_eq!(
+            limiter.allow_changes(now, &[(1, 50, 100), (2, 1001, 1000)]),
+            Err((2, 1000))
+        );
+        assert!(limiter.allow_changes(now, &[(1, 100, 100)]).is_ok());
+    }
+
+    #[test]
+    fn gmail_accounts_change_more_a_minute() {
+        assert_eq!(changes_per_minute(MailProtocol::Gmail), 1000);
+        assert_eq!(changes_per_minute(MailProtocol::Imap), 100);
+        assert_eq!(changes_per_minute(MailProtocol::Jmap), 100);
+    }
+
+    #[test]
+    fn five_hundred_imap_messages_are_refused_at_once() {
+        let mut limiter = RateLimiter::default();
+        assert_eq!(
+            limiter.allow_changes(Instant::now(), &[(1, 500, 100)]),
+            Err((1, 100))
+        );
     }
 
     #[test]
