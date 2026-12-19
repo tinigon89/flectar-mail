@@ -219,6 +219,88 @@ pub(super) fn group_steps(
     steps
 }
 
+/// Sends a batch's label changes to Gmail and settles its actions by the
+/// answer (see [`finish_batch`]).
+pub(super) async fn execute_batch(
+    api: &GmailApi,
+    items: Vec<(repo::actions::PendingAction, String)>,
+    add: Vec<String>,
+    remove: Vec<String>,
+) -> Result<()> {
+    let (actions, ids): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+    let result = api.batch_modify(&ids, &add, &remove).await;
+    finish_batch(&api.ctx, &actions, result).await
+}
+
+/// Settles a batch's claimed `actions` by Gmail's answer, `result`, as
+/// [`super::execute_claimed`] settles one action. A batch Gmail took is
+/// done. One Gmail asked to wait for waits as a whole, without spending a
+/// try, and the turn stops. One that needs a sign-in waits a minute. Any
+/// other failure may be one message's, so each action goes back to the
+/// queue marked `noBatch`, to go alone and fail, or not, on its own.
+pub(super) async fn finish_batch(
+    ctx: &SyncCtx,
+    actions: &[repo::actions::PendingAction],
+    result: Result<()>,
+) -> Result<()> {
+    match result {
+        Ok(()) => {
+            for action in actions {
+                let action_id = action.id;
+                ctx.db
+                    .write(move |conn| repo::actions::set_state(conn, action_id, "done", None))
+                    .await?;
+                ctx.bus.emit(CoreEvent::ActionState {
+                    action_id,
+                    state: "done".into(),
+                    error: None,
+                });
+            }
+            Ok(())
+        }
+        Err(error @ CoreError::RateLimited { .. }) => {
+            for action in actions {
+                crate::queue::defer_limited(ctx, action.id, &error).await?;
+            }
+            Err(error)
+        }
+        Err(error @ (CoreError::NeedsReauth | CoreError::Auth(_))) => {
+            let message = error.to_string();
+            let ids: Vec<i64> = actions.iter().map(|action| action.id).collect();
+            ctx.db
+                .write(move |conn| {
+                    for id in ids {
+                        repo::actions::bump_attempt(conn, id, now_ms() + 60_000, &message)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            Err(CoreError::NeedsReauth)
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let alone: Vec<(i64, Value)> = actions
+                .iter()
+                .map(|action| {
+                    let mut payload = action.payload.clone();
+                    payload["noBatch"] = Value::Bool(true);
+                    (action.id, payload)
+                })
+                .collect();
+            ctx.db
+                .write(move |conn| {
+                    for (id, payload) in alone {
+                        repo::actions::set_payload(conn, id, &payload)?;
+                        repo::actions::set_state(conn, id, "pending", Some(&message))?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            Ok(())
+        }
+    }
+}
+
 impl GmailApi {
     /// Adds `add` and takes `remove` off every message of `ids`, Gmail's
     /// message ids, at most [`ACTION_BATCH_SIZE`] of them.

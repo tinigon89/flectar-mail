@@ -317,3 +317,107 @@ fn batches_stop_at_their_size() {
     let steps = group_steps((1..=5).map(trash).collect(), 2);
     assert_eq!(shape(&steps), vec![vec![1, 2], vec![3, 4], vec![5]]);
 }
+
+/// Three trash actions taken from the queue, as a batch's are.
+async fn claimed_three(ctx: &SyncCtx) -> Vec<repo::actions::PendingAction> {
+    ctx.db
+        .write(|conn| {
+            let mut actions = Vec::new();
+            for _ in 0..3 {
+                let id = repo::actions::enqueue(
+                    conn,
+                    1,
+                    "trash",
+                    None,
+                    None,
+                    &json!({"messageOnly": true}),
+                    None,
+                )?;
+                assert!(repo::actions::try_claim(conn, id)?);
+                actions.push(repo::actions::get(conn, id)?.unwrap());
+            }
+            Ok(actions)
+        })
+        .await
+        .unwrap()
+}
+
+/// Each action's state, attempts, not_before and payload, as stored now.
+async fn stored_actions(
+    ctx: &SyncCtx,
+    actions: &[repo::actions::PendingAction],
+) -> Vec<repo::actions::PendingAction> {
+    let ids: Vec<i64> = actions.iter().map(|action| action.id).collect();
+    ctx.db
+        .read(move |conn| {
+            ids.iter()
+                .map(|id| Ok(repo::actions::get(conn, *id)?.unwrap()))
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_batch_gmail_took_is_done() {
+    let (_dir, ctx, _config) = gmail_account().await;
+    let actions = claimed_three(&ctx).await;
+    finish_batch(&ctx, &actions, Ok(())).await.unwrap();
+    for action in stored_actions(&ctx, &actions).await {
+        assert_eq!(action.state, "done");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_gmail_slowed_waits_without_spending_a_try() {
+    let (_dir, ctx, _config) = gmail_account().await;
+    let actions = claimed_three(&ctx).await;
+    let before = now_ms();
+    let result = finish_batch(
+        &ctx,
+        &actions,
+        Err(CoreError::RateLimited {
+            service: "Gmail".into(),
+            kind: LimitKind::Requests,
+            retry_after: Some(Duration::from_secs(30)),
+            detail: "slow down".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(result, Err(CoreError::RateLimited { .. })));
+    for action in stored_actions(&ctx, &actions).await {
+        assert_eq!(action.state, "pending");
+        assert_eq!(action.attempts, 0);
+        assert!(action.not_before.unwrap() >= before + 29_000);
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_batch_goes_one_by_one() {
+    let (_dir, ctx, _config) = gmail_account().await;
+    let actions = claimed_three(&ctx).await;
+    finish_batch(
+        &ctx,
+        &actions,
+        Err(CoreError::Other("Gmail 400 Bad Request: Invalid id".into())),
+    )
+    .await
+    .unwrap();
+    for action in stored_actions(&ctx, &actions).await {
+        assert_eq!(action.state, "pending");
+        assert_eq!(action.payload["noBatch"], true);
+        assert_eq!(action.payload["messageOnly"], true);
+    }
+}
+
+#[tokio::test]
+async fn a_batch_that_needs_sign_in_waits_a_minute() {
+    let (_dir, ctx, _config) = gmail_account().await;
+    let actions = claimed_three(&ctx).await;
+    let result = finish_batch(&ctx, &actions, Err(CoreError::NeedsReauth)).await;
+    assert!(matches!(result, Err(CoreError::NeedsReauth)));
+    for action in stored_actions(&ctx, &actions).await {
+        assert_eq!(action.state, "pending");
+        assert_eq!(action.attempts, 1);
+    }
+}
