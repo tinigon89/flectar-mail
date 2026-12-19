@@ -180,7 +180,7 @@ struct GmailApi {
     /// Headers the account's rules test (#238), fetched with new mail's
     /// metadata besides [`METADATA_HEADERS`].
     rule_headers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    /// Where [`batch::GmailApi::batch_modify`] sends its requests: Gmail,
+    /// Where [`GmailApi::batch_modify`] sends its requests: Gmail,
     /// or a stand-in in tests.
     batch_base: String,
 }
