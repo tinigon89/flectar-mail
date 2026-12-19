@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod batch;
 mod idle;
 mod prefetch;
 
@@ -178,7 +179,9 @@ struct GmailApi {
     account: AccountConfig,
     /// Headers the account's rules test (#238), fetched with new mail's
     /// metadata besides [`METADATA_HEADERS`].
-    rule_headers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    rule_headers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,    /// Where [`batch::GmailApi::batch_modify`] sends its requests: Gmail,
+    /// or a stand-in in tests.
+    batch_base: String,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +227,7 @@ impl GmailApi {
             ctx,
             account,
             rule_headers: Default::default(),
+            batch_base: GMAIL_API.to_owned(),
         })
     }
 
