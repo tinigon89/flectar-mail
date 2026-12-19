@@ -239,7 +239,9 @@ async fn a_message_marked_no_batch_is_left_alone() {
 async fn kinds_change_the_labels_apply_action_does() {
     let (_dir, ctx, config) = gmail_account().await;
     let message = stored(&ctx, &config, "m1", &["INBOX", "UNREAD"]).await;
-    let cases: &[(&str, Value, Option<(&[&str], &[&str])>)] = &[
+    /// A kind, its payload, and the labels it adds and takes off.
+    type Case<'a> = (&'a str, Value, Option<(&'a [&'a str], &'a [&'a str])>);
+    let cases: &[Case] = &[
         ("mark_read", json!({}), Some((&[], &["UNREAD"]))),
         ("archive", json!({}), Some((&[], &["INBOX"]))),
         ("spam", json!({}), Some((&["SPAM"], &["INBOX", "TRASH"]))),
