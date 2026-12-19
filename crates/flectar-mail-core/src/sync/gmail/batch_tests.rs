@@ -421,3 +421,61 @@ async fn a_batch_that_needs_sign_in_waits_a_minute() {
         assert_eq!(action.attempts, 1);
     }
 }
+
+/// Three messages in the Inbox, each with a queued trash of that message
+/// alone, as an agent's move to Trash leaves them.
+async fn three_trashed(ctx: &SyncCtx, config: &AccountConfig) -> Vec<repo::actions::PendingAction> {
+    let mut actions = Vec::new();
+    for gm in ["m1", "m2", "m3"] {
+        let message = stored(ctx, config, gm, &["INBOX"]).await;
+        actions.push(queued(ctx, "trash", message, json!({"messageOnly": true})).await);
+    }
+    actions
+}
+
+#[tokio::test]
+async fn queued_trash_goes_to_gmail_in_one_request() {
+    let (_dir, ctx, config) = signed_in_account().await;
+    let actions = three_trashed(&ctx, &config).await;
+    let (origin, taken) = fake_gmail(vec![OK_EMPTY.to_owned()]).await;
+    let api = GmailApi::new(ctx.clone(), config)
+        .unwrap()
+        .with_batch_base(&origin);
+    let (_tx, mut rx) = mpsc::channel(1);
+    let remaining = execute_actions(&api, &mut rx).await.unwrap();
+    assert!(!remaining);
+    let taken = taken.lock().unwrap().clone();
+    assert_eq!(taken.len(), 1);
+    assert!(taken[0].0.contains("/messages/batchModify"), "{}", taken[0].0);
+    let body: Value = serde_json::from_str(&taken[0].1).unwrap();
+    assert_eq!(body["ids"], json!(["m1", "m2", "m3"]));
+    assert_eq!(body["addLabelIds"], json!(["TRASH"]));
+    for action in stored_actions(&ctx, &actions).await {
+        assert_eq!(action.state, "done");
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_batch_is_left_to_go_one_by_one() {
+    let (_dir, ctx, config) = signed_in_account().await;
+    let actions = three_trashed(&ctx, &config).await;
+    let body = r#"{"error":{"message":"Invalid id","errors":[{"reason":"invalidArgument"}]}}"#;
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (origin, taken) = fake_gmail(vec![response]).await;
+    let api = GmailApi::new(ctx.clone(), config)
+        .unwrap()
+        .with_batch_base(&origin);
+    let (_tx, mut rx) = mpsc::channel(1);
+    // Not run again: alone, they would go to Gmail itself.
+    let remaining = execute_actions(&api, &mut rx).await.unwrap();
+    assert!(remaining);
+    assert_eq!(taken.lock().unwrap().len(), 1);
+    for action in stored_actions(&ctx, &actions).await {
+        assert_eq!(action.state, "pending");
+        assert_eq!(action.payload["noBatch"], true);
+    }
+}

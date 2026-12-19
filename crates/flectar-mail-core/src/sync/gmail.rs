@@ -5414,18 +5414,48 @@ fn conversation_scope(
 
 async fn execute_actions(api: &GmailApi, send_rx: &mut mpsc::Receiver<()>) -> Result<bool> {
     const LIMIT: i64 = 20;
+    // Label changes of single messages go a thousand to a request (see
+    // `batch`), so a turn reads that many; the rest still go LIMIT a turn.
+    const DUE_AT_ONCE: i64 = batch::ACTION_BATCH_SIZE as i64;
     let account_id = api.account.id;
     let db = &api.ctx.db;
     let actions = db
-        .read(move |conn| repo::actions::due(conn, account_id, now_ms(), LIMIT))
+        .read(move |conn| repo::actions::due(conn, account_id, now_ms(), DUE_AT_ONCE))
         .await?;
+    let mut items = Vec::with_capacity(actions.len());
+    for action in actions {
+        let change = batch::batchable_change(&api.ctx, &api.account, &action).await?;
+        items.push((action, change));
+    }
     // Even the last action in a full batch can be a long upload. Bound
     // the sends that run alongside the batch separately so sync gets a turn.
     let mut extra_sends = LIMIT;
-    for action in actions {
+    let mut singles = 0;
+    for step in batch::group_steps(items, batch::ACTION_BATCH_SIZE) {
         if extra_sends == 0 {
             break;
         }
+        let action = match step {
+            batch::Step::Batch { items, add, remove } => {
+                let mut claimed = Vec::with_capacity(items.len());
+                for (action, gm_msgid) in items {
+                    if let Some(action) = db.write(move |conn| claim_action(conn, action)).await? {
+                        claimed.push((action, gm_msgid));
+                    }
+                }
+                if claimed.len() > 1 {
+                    batch::execute_batch(api, claimed, add, remove).await?;
+                } else if let Some((action, _)) = claimed.pop() {
+                    execute_claimed(api, action).await?;
+                }
+                continue;
+            }
+            batch::Step::Single(action) => action,
+        };
+        if singles == LIMIT {
+            break;
+        }
+        singles += 1;
         let Some(action) = db.write(move |conn| claim_action(conn, action)).await? else {
             continue;
         };
