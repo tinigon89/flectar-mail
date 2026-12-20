@@ -13,10 +13,17 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
 
 /// The shortest passphrase a backup takes, in characters.
 pub const MIN_PASSPHRASE_CHARS: usize = 12;
+
+/// `passphrase` as the key is made from it: composed (NFC), so accents typed
+/// as one character or as a letter with combining marks are the same.
+pub fn normalized_passphrase(passphrase: &str) -> Zeroizing<String> {
+    Zeroizing::new(passphrase.nfc().collect())
+}
 
 const KDF: &str = "argon2id";
 const CIPHER: &str = "xchacha20poly1305";
@@ -169,6 +176,7 @@ fn derive_key(
         Some(32),
     )
     .map_err(|_| SealError::Unsupported)?;
+    let passphrase = normalized_passphrase(passphrase);
     let mut key = Zeroizing::new([0u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
@@ -306,6 +314,22 @@ mod tests {
         assert_eq!(sealed.kdf_params, KdfParams::DEFAULT);
         assert_eq!(
             open(&sealed, PASSPHRASE, b"ctx").unwrap().as_slice(),
+            b"secret"
+        );
+    }
+
+    #[test]
+    fn a_passphrase_opens_however_its_accents_were_typed() {
+        // One computer types "ậ" as one character, another as "a" with two
+        // combining marks; both are the same passphrase.
+        let composed = "m\u{1EAD}t kh\u{1EA9}u d\u{00E0}i";
+        let decomposed = "ma\u{0323}\u{0302}t kha\u{0302}\u{0309}u da\u{0300}i";
+        assert_ne!(composed, decomposed);
+
+        let sealed = seal_with(b"secret", composed, b"ctx", SMALL).unwrap();
+
+        assert_eq!(
+            open(&sealed, decomposed, b"ctx").unwrap().as_slice(),
             b"secret"
         );
     }

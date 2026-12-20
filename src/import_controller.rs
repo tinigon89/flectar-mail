@@ -9,9 +9,7 @@
 //! earlier opening never replaces the current one.
 
 use super::*;
-use crate::data_controller::{
-    BACKUP_SEAL_CONTEXT, format_storage_size, restore_account_backup, sealed_credentials,
-};
+use crate::data_controller::{format_storage_size, restore_account_backup, sealed_credentials};
 use flectar_mail_core::accounts::portable_secrets::PortableSecrets;
 use flectar_mail_core::accounts::sealed_backup::{SealError, SealedSecrets, open};
 use flectar_mail_core::mail_import::{
@@ -69,6 +67,8 @@ struct ImportSession {
 struct PendingBackup {
     bytes: Vec<u8>,
     sealed: SealedSecrets,
+    /// What the secrets are bound to: the rest of the file.
+    context: Vec<u8>,
 }
 
 impl ImportSession {
@@ -1051,9 +1051,12 @@ pub(super) fn register_import_callbacks(
                             };
                             match sealed {
                                 // A phone restores without them for now.
-                                Some(sealed) if cfg!(desktop) => {
-                                    session.borrow_mut().pending_backup =
-                                        Some(PendingBackup { bytes, sealed });
+                                Some((sealed, context)) if cfg!(desktop) => {
+                                    session.borrow_mut().pending_backup = Some(PendingBackup {
+                                        bytes,
+                                        sealed,
+                                        context,
+                                    });
                                     ui.set_stage("passphrase".into());
                                     let dialog = app.global::<BackupPassphrase>();
                                     dialog.set_problem("".into());
@@ -1622,19 +1625,23 @@ pub(super) fn register_import_callbacks(
         if dialog.get_busy() || passphrase.is_empty() {
             return;
         }
-        let (generation, sealed) = {
+        let (generation, sealed, context) = {
             let session = restore_session.borrow();
             let Some(pending) = &session.pending_backup else {
                 return;
             };
-            (session.generation, pending.sealed.clone())
+            (
+                session.generation,
+                pending.sealed.clone(),
+                pending.context.clone(),
+            )
         };
         let passphrase = Zeroizing::new(passphrase.to_string());
         dialog.set_busy(true);
         let opening: documents::DocumentFuture<Result<PortableSecrets, SealError>> =
             Box::pin(async move {
                 tokio::task::spawn_blocking(move || {
-                    let plain = open(&sealed, &passphrase, BACKUP_SEAL_CONTEXT)?;
+                    let plain = open(&sealed, &passphrase, &context)?;
                     serde_json::from_slice::<PortableSecrets>(&plain)
                         .map_err(|_| SealError::Damaged)
                 })

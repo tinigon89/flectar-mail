@@ -9,6 +9,8 @@ import { TypeScale } from "../typography.slint";
 export global BackupPassphrase {
     // The "Include passwords and sign-ins" choice in Settings, off at first.
     in-out property <bool> include-sign-ins;
+    // Phones don't carry sign-ins yet, so they don't offer to.
+    in-out property <bool> sign-ins-supported: true;
     // "" when closed, "export" choosing a passphrase, "import" opening a
     // backup with one.
     in-out property <string> dialog;

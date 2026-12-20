@@ -146,6 +146,10 @@ impl Core {
                 .min_by_key(|config| config.id)
         };
         let states = self.sync_states().await?;
+        // What was put in, not what the accounts say afterwards: a resumed
+        // account's first sync may already have run, and the report must not
+        // depend on how fast.
+        let mut installed = std::collections::HashSet::new();
         for account in &secrets.accounts {
             let Some(config) = by_mailbox(&account.email) else {
                 continue;
@@ -161,10 +165,7 @@ impl Core {
                 continue;
             };
             let waiting = states.get(&config.id).map(String::as_str) == Some(NEEDS_SIGN_IN);
-            let has_own = credentials::load_async(self.credentials.clone(), config.id, slot)
-                .await
-                .is_ok();
-            if (!waiting && has_own) || !travels(kind, secret) {
+            if !travels(kind, secret) || (!waiting && self.keeps_its_own(config.id, slot).await) {
                 continue;
             }
             let id = config.id;
@@ -185,6 +186,7 @@ impl Core {
             {
                 tracing::warn!(account_id = id, %error, "a restored SMTP password could not be kept");
             }
+            installed.insert(id);
             if slot == Slot::OAuthBundle {
                 self.tokens.invalidate(id).await;
             }
@@ -204,7 +206,6 @@ impl Core {
             }
         }
 
-        let states = self.sync_states().await?;
         let mut counted = std::collections::HashSet::new();
         let mut report = SignInReport::default();
         for email in backup_emails {
@@ -214,13 +215,32 @@ impl Core {
             if !counted.insert(config.id) {
                 continue;
             }
-            if states.get(&config.id).map(String::as_str) == Some(NEEDS_SIGN_IN) {
+            let waited = states.get(&config.id).map(String::as_str) == Some(NEEDS_SIGN_IN);
+            if waited && !installed.contains(&config.id) {
                 report.needs_sign_in += 1;
             } else {
                 report.signed_in += 1;
             }
         }
         Ok(report)
+    }
+
+    /// Whether an account that isn't waiting for a sign-in holds one of its
+    /// own in `slot`, or in the slots older versions kept OAuth sign-ins in.
+    /// A store that can't say right now counts as holding one: a working
+    /// account is never overwritten on a guess.
+    async fn keeps_its_own(&self, account_id: i64, slot: Slot) -> bool {
+        let mut own = vec![slot];
+        if slot == Slot::OAuthBundle {
+            own.push(Slot::RefreshToken);
+        }
+        for slot in own {
+            match credentials::load_async(self.credentials.clone(), account_id, slot).await {
+                Err(error) if credentials::is_missing(&error) => {}
+                _ => return true,
+            }
+        }
+        false
     }
 
     /// Every account's sync state, by id.

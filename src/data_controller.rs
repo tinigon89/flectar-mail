@@ -769,6 +769,22 @@ fn backup_dialog(app: &AppWindow, title: UiMessage) -> documents::DocumentDialog
 /// same, so secrets can't be moved into another kind of file.
 pub(crate) const BACKUP_SEAL_CONTEXT: &[u8] = b"flectar-mail-account-backup/2";
 
+/// What a backup's sealed secrets are bound to: the kind of file and a digest
+/// of everything else in it. Secrets open only in the file they were sealed
+/// into, so changing its accounts — where a password is sent — or its
+/// preferences shuts them.
+pub(crate) fn backup_seal_context(document: &serde_json::Value) -> Vec<u8> {
+    use sha2::Digest as _;
+    let mut bound = document.clone();
+    if let Some(fields) = bound.as_object_mut() {
+        fields.remove("credentials");
+        fields.remove("includesCredentials");
+    }
+    let mut context = BACKUP_SEAL_CONTEXT.to_vec();
+    context.extend_from_slice(&sha2::Sha256::digest(bound.to_string().as_bytes()));
+    context
+}
+
 fn backup_file_name(date: chrono::NaiveDate, with_sign_ins: bool) -> String {
     let sign_ins = if with_sign_ins { "-sign-ins" } else { "" };
     format!("flectar-mail-backup-{}{sign_ins}.json", date.format("%Y-%m-%d"))
@@ -797,6 +813,10 @@ fn backup_document(
 
 /// Why a chosen passphrase can't seal a backup, or `None` when it can.
 fn passphrase_problem(first: &str, second: &str) -> Option<UiMessage> {
+    let (first, second) = (
+        sealed_backup::normalized_passphrase(first),
+        sealed_backup::normalized_passphrase(second),
+    );
     if first.chars().count() < sealed_backup::MIN_PASSPHRASE_CHARS {
         Some(UiMessage::plain("Use at least 12 characters."))
     } else if first != second {
@@ -826,14 +846,18 @@ fn backup_credentials(backup: &serde_json::Value) -> Result<Option<SealedSecrets
 
 /// [`backup_credentials`] of a backup file. A file that is not one says
 /// nothing here: restoring it says what is wrong.
-pub(super) fn sealed_credentials(bytes: &[u8]) -> Result<Option<SealedSecrets>, String> {
+/// With them, the context they open in ([`backup_seal_context`]).
+#[allow(clippy::type_complexity)]
+pub(super) fn sealed_credentials(
+    bytes: &[u8],
+) -> Result<Option<(SealedSecrets, Vec<u8>)>, String> {
     if bytes.len() as u64 > MAX_ACCOUNT_BACKUP_BYTES {
         return Ok(None);
     }
-    match serde_json::from_slice::<serde_json::Value>(bytes) {
-        Ok(backup) => backup_credentials(&backup),
-        Err(_) => Ok(None),
-    }
+    let Ok(backup) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Ok(None);
+    };
+    Ok(backup_credentials(&backup)?.map(|sealed| (sealed, backup_seal_context(&backup))))
 }
 
 /// What exporting an account backup needs, shared by the plain export and the
@@ -1565,6 +1589,8 @@ pub(super) fn register_data_management_callbacks(
         // open would start a second export.
         exporting: Rc::new(Cell::new(false)),
     };
+    app.global::<BackupPassphrase>()
+        .set_sign_ins_supported(cfg!(desktop));
     let export = backup_export.clone();
     app.on_export_account_backup(move || {
         let Some(app) = export.app.upgrade() else {
@@ -1573,7 +1599,8 @@ pub(super) fn register_data_management_callbacks(
         if export.exporting.get() {
             return;
         }
-        if app.global::<BackupPassphrase>().get_include_sign_ins() {
+        // Phones don't carry sign-ins yet.
+        if cfg!(desktop) && app.global::<BackupPassphrase>().get_include_sign_ins() {
             if export.state.borrow().account_configs.is_empty() {
                 app.set_sync_status(UiMessage::plain(
                     "Connect an account before creating a backup.",
@@ -1621,6 +1648,13 @@ pub(super) fn register_data_management_callbacks(
                 return;
             };
             let passphrase = Zeroizing::new(first.to_string());
+            let created_at = Utc::now().to_rfc3339();
+            let context = backup_seal_context(&backup_document(
+                accounts.clone(),
+                preferences.clone(),
+                created_at.clone(),
+                None,
+            ));
             dialog.set_busy(true);
             export.exporting.set(true);
             let sealing: documents::DocumentFuture<(SealedSecrets, usize)> =
@@ -1637,7 +1671,7 @@ pub(super) fn register_data_management_callbacks(
                     // Argon2 takes a moment and 64 MiB; keep it off the
                     // runtime's workers.
                     let sealed = tokio::task::spawn_blocking(move || {
-                        seal(&plain, &passphrase, BACKUP_SEAL_CONTEXT)
+                        seal(&plain, &passphrase, &context)
                     })
                     .await
                     .map_err(|error| error.to_string())?
@@ -1655,12 +1689,8 @@ pub(super) fn register_data_management_callbacks(
                 dialog.set_dialog("".into());
                 match result {
                     Ok((sealed, carried)) => {
-                        let document = backup_document(
-                            accounts,
-                            preferences,
-                            Utc::now().to_rfc3339(),
-                            Some(sealed),
-                        );
+                        let document =
+                            backup_document(accounts, preferences, created_at, Some(sealed));
                         export.save(&app, document, Some(carried));
                     }
                     Err(error) => {
@@ -2625,10 +2655,31 @@ mod tests {
         );
     }
 
+    /// A file as the export writes it: `secrets` sealed under `passphrase`,
+    /// bound to the rest of the file.
+    fn exported_file(preferences: serde_json::Value, secrets: &[u8], passphrase: &str) -> Vec<u8> {
+        use flectar_mail_core::accounts::sealed_backup::{KdfParams, seal_with};
+        let cheap = KdfParams {
+            memory_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let created_at = "2026-12-20T10:00:00+00:00".to_owned();
+        let plain = backup_document(Vec::new(), preferences.clone(), created_at.clone(), None);
+        let sealed = seal_with(secrets, passphrase, &backup_seal_context(&plain), cheap).unwrap();
+        serde_json::to_vec_pretty(&backup_document(
+            Vec::new(),
+            preferences,
+            created_at,
+            Some(sealed),
+        ))
+        .unwrap()
+    }
+
     #[test]
     fn secrets_sealed_on_export_open_on_import() {
         use flectar_mail_core::accounts::portable_secrets::{AccountSecrets, PortableSecrets};
-        use flectar_mail_core::accounts::sealed_backup::{KdfParams, open, seal_with};
+        use flectar_mail_core::accounts::sealed_backup::open;
         let secrets = PortableSecrets {
             accounts: vec![AccountSecrets {
                 email: "a@example.org".into(),
@@ -2638,31 +2689,38 @@ mod tests {
             }],
             app: [("deepl_key".to_owned(), "k".to_owned())].into_iter().collect(),
         };
-        let cheap = KdfParams {
-            memory_kib: 64,
-            iterations: 1,
-            parallelism: 1,
-        };
-        let sealed = seal_with(
+        let file = exported_file(
+            serde_json::json!({"theme": "dark"}),
             &serde_json::to_vec(&secrets).unwrap(),
             "a long passphrase",
-            BACKUP_SEAL_CONTEXT,
-            cheap,
-        )
-        .unwrap();
-        let file = serde_json::to_vec_pretty(&backup_document(
-            Vec::new(),
-            serde_json::json!({}),
-            "2026-12-20T10:00:00+00:00".into(),
-            Some(sealed),
-        ))
-        .unwrap();
+        );
 
-        let read: serde_json::Value = serde_json::from_slice(&file).unwrap();
-        let sealed = backup_credentials(&read).unwrap().unwrap();
-        let plain = open(&sealed, "a long passphrase", BACKUP_SEAL_CONTEXT).unwrap();
+        let (sealed, context) = sealed_credentials(&file).unwrap().unwrap();
+        let plain = open(&sealed, "a long passphrase", &context).unwrap();
         let opened: PortableSecrets = serde_json::from_slice(&plain).unwrap();
 
         assert_eq!(opened, secrets);
+    }
+
+    #[test]
+    fn a_changed_file_keeps_its_secrets_shut() {
+        use flectar_mail_core::accounts::sealed_backup::{SealError, open};
+        let file = exported_file(
+            serde_json::json!({"theme": "dark"}),
+            b"{}",
+            "a long passphrase",
+        );
+        // Someone who can write the file, but doesn't know the passphrase,
+        // points it somewhere else.
+        let mut changed: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        changed["accounts"] = serde_json::json!([{"email": "a@example.org", "smtpHost": "evil.example"}]);
+        let changed = serde_json::to_vec(&changed).unwrap();
+
+        let (sealed, context) = sealed_credentials(&changed).unwrap().unwrap();
+
+        assert_eq!(
+            open(&sealed, "a long passphrase", &context).map(|_| ()),
+            Err(SealError::WrongPassphrase)
+        );
     }
 }

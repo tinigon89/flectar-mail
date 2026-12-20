@@ -481,3 +481,84 @@ async fn a_failing_store_leaves_that_account_waiting() {
         }
     );
 }
+
+#[tokio::test]
+async fn a_working_account_on_old_sign_in_slots_keeps_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = core(&directory).await;
+    add_account(&core, 3, "me@gmail.com", "gmail", "oauth2", PLAIN).await;
+    put(&core, 3, Slot::RefreshToken, "its-own").await;
+
+    let report = core
+        .install_portable_secrets(
+            &carrying("me@gmail.com", &[("oauth_bundle", "bundle")]),
+            &["me@gmail.com".into()],
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(get(&core, 3, Slot::OAuthBundle).await, None);
+    assert_eq!(
+        get(&core, 3, Slot::RefreshToken).await.as_deref(),
+        Some("its-own")
+    );
+    assert_eq!(report.signed_in, 1);
+}
+
+/// A store that can't be read for one account just now, though it takes
+/// writes.
+struct UnreadableFor {
+    account_id: i64,
+    inner: DevelopmentFileCredentialStore,
+}
+
+impl credentials::CredentialStore for UnreadableFor {
+    fn store(&self, account_id: i64, slot: Slot, secret: &str) -> crate::error::Result<()> {
+        self.inner.store(account_id, slot, secret)
+    }
+    fn load(&self, account_id: i64, slot: Slot) -> crate::error::Result<String> {
+        if account_id == self.account_id {
+            return Err(crate::error::CoreError::CredentialStoreUnavailable(
+                "timed out".into(),
+            ));
+        }
+        self.inner.load(account_id, slot)
+    }
+    fn delete(&self, account_id: i64, slot: Slot) -> crate::error::Result<()> {
+        self.inner.delete(account_id, slot)
+    }
+    fn delete_all(&self, account_id: i64) -> crate::error::Result<()> {
+        self.inner.delete_all(account_id)
+    }
+}
+
+#[tokio::test]
+async fn a_working_account_the_store_cannot_read_is_left_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("credentials.json");
+    let credentials = Arc::new(UnreadableFor {
+        account_id: 1,
+        inner: DevelopmentFileCredentialStore::new(file.clone()),
+    });
+    let core =
+        Core::start_mail_ui_with_credentials(Paths::for_tests(directory.path()), credentials)
+            .await
+            .unwrap();
+    add_account(&core, 1, "one@example.com", "generic", "password", PLAIN).await;
+
+    core.install_portable_secrets(
+        &carrying("one@example.com", &[("password", "from-the-file")]),
+        &["one@example.com".into()],
+        false,
+    )
+    .await
+    .unwrap();
+
+    use credentials::CredentialStore;
+    assert!(
+        DevelopmentFileCredentialStore::new(file)
+            .load(1, Slot::Password)
+            .is_err()
+    );
+}
