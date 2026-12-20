@@ -12,6 +12,7 @@
 
 use crate::Core;
 use crate::accounts::credentials::{self, Slot};
+use crate::accounts::mailbox_key;
 use crate::db::repo;
 use crate::device_sync::sign_ins::{kind_for, travels};
 use crate::error::Result;
@@ -102,6 +103,136 @@ impl Core {
             }
         }
         Ok(gathered)
+    }
+}
+
+/// How the accounts a backup restored stand once its secrets are in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SignInReport {
+    pub signed_in: usize,
+    pub needs_sign_in: usize,
+}
+
+const NEEDS_SIGN_IN: &str = "needs_reauth";
+
+impl Core {
+    /// Put a backup's secrets into the accounts here that need them: those
+    /// waiting for a sign-in, or without a secret of their kind. An account
+    /// that works keeps its own. Each account stands alone: one the
+    /// credential store can't take stays waiting, and the rest go on.
+    ///
+    /// No provider is asked whether a sign-in still works. One it rejects
+    /// sends its account back to waiting on its first sync, as any sign-in
+    /// that stops working does.
+    ///
+    /// The app's keys go in when `restore_app_keys`, as the restore that
+    /// carried them also brought back the settings they belong to. The report
+    /// counts the accounts named in `backup_emails`.
+    pub async fn install_portable_secrets(
+        &self,
+        secrets: &PortableSecrets,
+        backup_emails: &[String],
+        restore_app_keys: bool,
+    ) -> Result<SignInReport> {
+        let configs = self
+            .db
+            .read(|conn| repo::accounts::list_configs(conn))
+            .await?;
+        let by_mailbox = |email: &str| {
+            let key = mailbox_key(email);
+            configs
+                .iter()
+                .filter(|config| mailbox_key(&config.email) == key)
+                .min_by_key(|config| config.id)
+        };
+        let states = self.sync_states().await?;
+        for account in &secrets.accounts {
+            let Some(config) = by_mailbox(&account.email) else {
+                continue;
+            };
+            if config.is_shared_mailbox() {
+                continue;
+            }
+            let Some(kind) = kind_for(config.auth_kind, config.provider) else {
+                continue;
+            };
+            let slot = kind.slot();
+            let Some(secret) = account.secrets.get(slot.key().as_ref()) else {
+                continue;
+            };
+            let waiting = states.get(&config.id).map(String::as_str) == Some(NEEDS_SIGN_IN);
+            let has_own = credentials::load_async(self.credentials.clone(), config.id, slot)
+                .await
+                .is_ok();
+            if (!waiting && has_own) || !travels(kind, secret) {
+                continue;
+            }
+            let id = config.id;
+            if let Err(error) =
+                credentials::store_async(self.credentials.clone(), id, slot, secret.clone()).await
+            {
+                tracing::warn!(account_id = id, %error, "a restored sign-in could not be kept");
+                continue;
+            }
+            if let Some(smtp) = account.secrets.get(Slot::SmtpPassword.key().as_ref())
+                && let Err(error) = credentials::store_async(
+                    self.credentials.clone(),
+                    id,
+                    Slot::SmtpPassword,
+                    smtp.clone(),
+                )
+                .await
+            {
+                tracing::warn!(account_id = id, %error, "a restored SMTP password could not be kept");
+            }
+            if slot == Slot::OAuthBundle {
+                self.tokens.invalidate(id).await;
+            }
+            if waiting && let Err(error) = self.resume_account(id).await {
+                tracing::warn!(account_id = id, %error, "a restored account could not resume");
+            }
+        }
+        if restore_app_keys {
+            for slot in APP_SLOTS {
+                if let Some(secret) = secrets.app.get(slot.key().as_ref())
+                    && let Err(error) =
+                        credentials::store_async(self.credentials.clone(), 0, slot, secret.clone())
+                            .await
+                {
+                    tracing::warn!(%error, "a restored app key could not be kept");
+                }
+            }
+        }
+
+        let states = self.sync_states().await?;
+        let mut counted = std::collections::HashSet::new();
+        let mut report = SignInReport::default();
+        for email in backup_emails {
+            let Some(config) = by_mailbox(email) else {
+                continue;
+            };
+            if !counted.insert(config.id) {
+                continue;
+            }
+            if states.get(&config.id).map(String::as_str) == Some(NEEDS_SIGN_IN) {
+                report.needs_sign_in += 1;
+            } else {
+                report.signed_in += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Every account's sync state, by id.
+    async fn sync_states(&self) -> Result<std::collections::HashMap<i64, String>> {
+        self.db
+            .read(|conn| {
+                Ok(conn
+                    .prepare("SELECT id, sync_state FROM accounts")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .await
     }
 }
 

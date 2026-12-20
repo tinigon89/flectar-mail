@@ -208,3 +208,276 @@ fn secrets_serialize_as_the_spec_shows() {
         })
     );
 }
+
+async fn set_state(core: &Core, account_id: i64, state: &str) {
+    let state = state.to_owned();
+    core.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE accounts SET sync_state = ?1 WHERE id = ?2",
+                rusqlite::params![state, account_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn state(core: &Core, account_id: i64) -> String {
+    core.db
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT sync_state FROM accounts WHERE id = ?1",
+                [account_id],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+fn carrying(email: &str, secrets: &[(&str, &str)]) -> PortableSecrets {
+    PortableSecrets {
+        accounts: vec![AccountSecrets {
+            email: email.into(),
+            secrets: secrets
+                .iter()
+                .map(|(slot, secret)| ((*slot).to_owned(), (*secret).to_owned()))
+                .collect(),
+        }],
+        app: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_restored_password_account_signs_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = core(&directory).await;
+    add_account(&core, 7, "me@example.com", "generic", "password", PLAIN).await;
+    set_state(&core, 7, "needs_reauth").await;
+
+    let report = core
+        .install_portable_secrets(
+            &carrying("me@example.com", &[("password", "p1")]),
+            &["me@example.com".into()],
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(get(&core, 7, Slot::Password).await.as_deref(), Some("p1"));
+    assert_ne!(state(&core, 7).await, "needs_reauth");
+    assert_eq!(
+        report,
+        SignInReport {
+            signed_in: 1,
+            needs_sign_in: 0
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_working_account_keeps_its_own_password() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = core(&directory).await;
+    add_account(&core, 1, "me@example.com", "generic", "password", PLAIN).await;
+    put(&core, 1, Slot::Password, "old").await;
+
+    core.install_portable_secrets(
+        &carrying("me@example.com", &[("password", "new")]),
+        &["me@example.com".into()],
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(get(&core, 1, Slot::Password).await.as_deref(), Some("old"));
+}
+
+#[tokio::test]
+async fn an_account_waiting_for_sign_in_takes_it_from_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = core(&directory).await;
+    add_account(&core, 1, "me@example.com", "generic", "password", PLAIN).await;
+    put(&core, 1, Slot::Password, "old").await;
+    set_state(&core, 1, "needs_reauth").await;
+
+    core.install_portable_secrets(
+        &carrying("me@example.com", &[("password", "new")]),
+        &["me@example.com".into()],
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(get(&core, 1, Slot::Password).await.as_deref(), Some("new"));
+}
+
+#[tokio::test]
+async fn accounts_match_by_mailbox_not_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = core(&directory).await;
+    add_account(&core, 42, "ab@gmail.com", "generic", "password", PLAIN).await;
+    set_state(&core, 42, "needs_reauth").await;
+
+    core.install_portable_secrets(
+        &carrying("A.B@gmail.com", &[("password", "p1")]),
+        &["A.B@gmail.com".into()],
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(get(&core, 42, Slot::Password).await.as_deref(), Some("p1"));
+}
+
+#[tokio::test]
+async fn secrets_for_unknown_addresses_are_ignored() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = core(&directory).await;
+    add_account(&core, 1, "me@example.com", "generic", "password", PLAIN).await;
+    set_state(&core, 1, "needs_reauth").await;
+
+    let report = core
+        .install_portable_secrets(
+            &carrying("someone@else.com", &[("password", "p1")]),
+            &["someone@else.com".into()],
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(get(&core, 1, Slot::Password).await, None);
+    assert_eq!(report, SignInReport::default());
+}
+
+#[tokio::test]
+async fn a_gmail_bundle_installs_and_resumes() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = core(&directory).await;
+    add_account(&core, 3, "me@gmail.com", "gmail", "oauth2", PLAIN).await;
+    set_state(&core, 3, "needs_reauth").await;
+
+    let report = core
+        .install_portable_secrets(
+            &carrying("me@gmail.com", &[("oauth_bundle", "bundle")]),
+            &["me@gmail.com".into()],
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        get(&core, 3, Slot::OAuthBundle).await.as_deref(),
+        Some("bundle")
+    );
+    assert_eq!(report.signed_in, 1);
+}
+
+#[tokio::test]
+async fn only_the_accounts_own_kind_installs() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = core(&directory).await;
+    add_account(&core, 1, "me@example.com", "generic", "password", PLAIN).await;
+    set_state(&core, 1, "needs_reauth").await;
+
+    core.install_portable_secrets(
+        &carrying("me@example.com", &[("oauth_bundle", "bundle")]),
+        &["me@example.com".into()],
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(get(&core, 1, Slot::OAuthBundle).await, None);
+    assert_eq!(state(&core, 1).await, "needs_reauth");
+}
+
+#[tokio::test]
+async fn app_keys_follow_restored_preferences() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = core(&directory).await;
+    put(&core, 0, Slot::AiApiKey, "mine").await;
+    let mut secrets = PortableSecrets::default();
+    secrets.app.insert("ai_api_key".into(), "theirs".into());
+
+    core.install_portable_secrets(&secrets, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(get(&core, 0, Slot::AiApiKey).await.as_deref(), Some("mine"));
+
+    core.install_portable_secrets(&secrets, &[], true)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&core, 0, Slot::AiApiKey).await.as_deref(),
+        Some("theirs")
+    );
+}
+
+/// A credential store that can't keep anything for one account.
+struct FailingFor {
+    account_id: i64,
+    inner: DevelopmentFileCredentialStore,
+}
+
+impl credentials::CredentialStore for FailingFor {
+    fn store(&self, account_id: i64, slot: Slot, secret: &str) -> crate::error::Result<()> {
+        if account_id == self.account_id {
+            return Err(crate::error::CoreError::CredentialStoreUnavailable(
+                "locked".into(),
+            ));
+        }
+        self.inner.store(account_id, slot, secret)
+    }
+    fn load(&self, account_id: i64, slot: Slot) -> crate::error::Result<String> {
+        self.inner.load(account_id, slot)
+    }
+    fn delete(&self, account_id: i64, slot: Slot) -> crate::error::Result<()> {
+        self.inner.delete(account_id, slot)
+    }
+    fn delete_all(&self, account_id: i64) -> crate::error::Result<()> {
+        self.inner.delete_all(account_id)
+    }
+}
+
+#[tokio::test]
+async fn a_failing_store_leaves_that_account_waiting() {
+    let directory = tempfile::tempdir().unwrap();
+    let credentials = Arc::new(FailingFor {
+        account_id: 1,
+        inner: DevelopmentFileCredentialStore::new(directory.path().join("credentials.json")),
+    });
+    let core =
+        Core::start_mail_ui_with_credentials(Paths::for_tests(directory.path()), credentials)
+            .await
+            .unwrap();
+    add_account(&core, 1, "one@example.com", "generic", "password", PLAIN).await;
+    add_account(&core, 2, "two@example.com", "generic", "password", PLAIN).await;
+    set_state(&core, 1, "needs_reauth").await;
+    set_state(&core, 2, "needs_reauth").await;
+    let mut secrets = carrying("one@example.com", &[("password", "p1")]);
+    secrets.accounts.push(AccountSecrets {
+        email: "two@example.com".into(),
+        secrets: BTreeMap::from([("password".into(), "p2".into())]),
+    });
+
+    let report = core
+        .install_portable_secrets(
+            &secrets,
+            &["one@example.com".into(), "two@example.com".into()],
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(state(&core, 1).await, "needs_reauth");
+    assert_eq!(get(&core, 2, Slot::Password).await.as_deref(), Some("p2"));
+    assert_eq!(
+        report,
+        SignInReport {
+            signed_in: 1,
+            needs_sign_in: 1
+        }
+    );
+}
