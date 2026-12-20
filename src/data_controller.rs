@@ -7,7 +7,9 @@
 
 use super::*;
 use chrono::Utc;
+use flectar_mail_core::accounts::sealed_backup::{self, SealedSecrets, seal};
 use flectar_mail_core::accounts::{backup as account_backup, mailbox_key};
+use zeroize::Zeroizing;
 use flectar_mail_core::models::{
     MailExport, PortableAccountConfig, Settings, normalized_workspace_list_pane_width,
 };
@@ -761,6 +763,211 @@ fn backup_dialog(app: &AppWindow, title: UiMessage) -> documents::DocumentDialog
     }
 }
 
+/// Names what a backup's sealed secrets belong to; opening them needs the
+/// same, so secrets can't be moved into another kind of file.
+pub(crate) const BACKUP_SEAL_CONTEXT: &[u8] = b"flectar-mail-account-backup/2";
+
+fn backup_file_name(date: chrono::NaiveDate, with_sign_ins: bool) -> String {
+    let sign_ins = if with_sign_ins { "-sign-ins" } else { "" };
+    format!("flectar-mail-backup-{}{sign_ins}.json", date.format("%Y-%m-%d"))
+}
+
+/// The backup file. Without sealed secrets it is what it always was.
+fn backup_document(
+    accounts: Vec<PortableAccountConfig>,
+    preferences: serde_json::Value,
+    created_at: String,
+    credentials: Option<SealedSecrets>,
+) -> serde_json::Value {
+    let mut document = serde_json::json!({
+        "format": account_backup::FORMAT,
+        "version": account_backup::VERSION,
+        "createdAt": created_at,
+        "includesCredentials": credentials.is_some(),
+        "accounts": accounts,
+        "preferences": preferences
+    });
+    if let Some(credentials) = credentials {
+        document["credentials"] = serde_json::json!(credentials);
+    }
+    document
+}
+
+/// Why a chosen passphrase can't seal a backup, or `None` when it can.
+fn passphrase_problem(first: &str, second: &str) -> Option<UiMessage> {
+    if first.chars().count() < sealed_backup::MIN_PASSPHRASE_CHARS {
+        Some(UiMessage::plain("Use at least 12 characters."))
+    } else if first != second {
+        Some(UiMessage::plain("The passphrases don't match."))
+    } else {
+        None
+    }
+}
+
+/// What exporting an account backup needs, shared by the plain export and the
+/// one sealed with a passphrase.
+#[derive(Clone)]
+struct BackupExport {
+    app: slint::Weak<AppWindow>,
+    state: Rc<RefCell<InboxState>>,
+    runtime: tokio::runtime::Handle,
+    documents: std::sync::Arc<dyn documents::DocumentProvider>,
+    temp_dir: PathBuf,
+    exporting: Rc<Cell<bool>>,
+}
+
+impl BackupExport {
+    /// The core, the accounts and the preferences a backup carries; `None`,
+    /// said in the status line, when there is no account to back up.
+    #[allow(clippy::type_complexity)]
+    fn contents(
+        &self,
+        app: &AppWindow,
+    ) -> Option<(
+        Option<std::sync::Arc<flectar_mail_core::Core>>,
+        Vec<PortableAccountConfig>,
+        serde_json::Value,
+    )> {
+        let (core, configs) = {
+            let state = self.state.borrow();
+            (state.core.clone(), state.account_configs.clone())
+        };
+        if configs.is_empty() {
+            app.set_sync_status(UiMessage::plain(
+                "Connect an account before creating a backup.",
+            ));
+            return None;
+        }
+        let preferences = core
+            .as_ref()
+            .and_then(|core| self.runtime.block_on(core.load_settings()).ok())
+            .map(|settings| {
+        let mail_profiles = settings
+            .mail_profiles
+            .iter()
+            .map(|profile| PortableMailProfile {
+                name: profile.name.clone(),
+                color: profile.color.clone(),
+                account_emails: configs
+                    .iter()
+                    .filter(|account| profile.account_ids.contains(&account.id))
+                    .map(|account| account.email.clone())
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let account_colors = configs
+            .iter()
+            .filter_map(|account| {
+                settings
+                    .account_colors
+                    .get(&account.id.to_string())
+                    .map(|color| (account.email.clone(), color.clone()))
+            })
+            .collect::<HashMap<_, _>>();
+        serde_json::json!({
+            "theme": settings.theme,
+            "messageAppearance": settings.message_appearance,
+            "reduceMotion": settings.reduce_motion,
+            "interfaceTextSize": settings.interface_text_size,
+            "readReceipts": settings.read_receipts,
+            "emptyTrashAfterDays": settings.empty_trash_after_days,
+            "emptyJunkAfterDays": settings.empty_junk_after_days,
+            "showAvatars": settings.show_avatars,
+            "showTabs": settings.show_tabs,
+            "conversationView": settings.conversation_view,
+            "keepMessagesOpen": settings.keep_messages_open,
+            "workspaceLayout": settings.workspace_layout,
+            "workspaceListPaneWidth": settings.workspace_list_pane_width,
+            "monochromeSidebarIcons": settings.monochrome_sidebar_icons,
+            "sidebarViews": settings.sidebar_views,
+            "appIcon": settings.app_icon,
+            "language": settings.language,
+            "timeFormat": settings.time_format,
+            "firstWeekday": settings.first_weekday,
+            "loadRemoteImages": settings.load_remote_images,
+            "removeLinkTracking": settings.remove_link_tracking,
+            "markRead": settings.mark_read.as_str(),
+            "singleKeyShortcuts": settings.single_key_shortcuts,
+            "keyboardShortcuts": settings.keyboard_shortcuts,
+            "collectOutgoingContacts": settings.collect_outgoing_contacts,
+            "collectIncomingContacts": settings.collect_incoming_contacts,
+            "contactSuggestAllAccounts": settings.contact_suggest_all_accounts,
+            "suggestLearnedContacts": settings.suggest_learned_contacts,
+            "spellingEnabled": settings.spelling_enabled,
+            "spellingLanguages": settings.spelling_languages,
+            // The services' keys stay in the system's credential store.
+            "translation": settings.translation,
+            "ai": settings.ai,
+            "notificationsEnabled": settings.notifications_enabled,
+            "notificationScope": settings.notification_scope,
+            "notificationOpenInWindow": settings.notification_open_in_window,
+            "soundEnabled": settings.sound_enabled,
+            "syncIntervalMinutes": settings.sync_interval_minutes,
+            "showTrayIcon": settings.background.show_tray_icon,
+            "keepRunningOnClose": settings.background.keep_running_on_close,
+            "startInBackground": settings.background.start_in_background,
+            "windowFrame": settings.window_frame,
+            "showAccountMarkers": settings.show_account_badges,
+            "accountColors": account_colors,
+            "mailProfiles": mail_profiles
+        })
+            })
+            .unwrap_or_else(|| serde_json::json!({}));
+        let accounts = configs
+            .iter()
+            .map(PortableAccountConfig::from)
+            .collect::<Vec<_>>();
+        Some((
+            core.map(|core| core.backup_core()),
+            accounts,
+            preferences,
+        ))
+    }
+
+    /// Ask where to save `document` and save it. `carried` counts the accounts
+    /// whose sign-ins it carries, when it carries any.
+    fn save(&self, app: &AppWindow, document: serde_json::Value, carried: Option<usize>) {
+        let bytes = match serde_json::to_vec_pretty(&document) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                app.set_sync_status(UiMessage::detail("Could not export backup: {}", error));
+                return;
+            }
+        };
+        let name = backup_file_name(Local::now().date_naive(), carried.is_some());
+        let dialog = backup_dialog(app, UiMessage::plain("Export Flectar Mail account backup"));
+        let request = documents::export_bytes(
+            self.documents.clone(),
+            self.temp_dir.clone(),
+            bytes,
+            name,
+            dialog,
+        );
+        let app_weak = app.as_weak();
+        let exporting = Rc::clone(&self.exporting);
+        exporting.set(true);
+        documents::run_request(&self.runtime, request, move |result| {
+            exporting.set(false);
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            match (result, carried) {
+                (Ok(true), None) => app.set_sync_status(UiMessage::plain(
+                    "Backup exported. Passwords and OAuth tokens were not included.",
+                )),
+                (Ok(true), Some(carried)) => app.set_sync_status(UiMessage::detail(
+                    "Backup exported with passwords and sign-ins for {} accounts.",
+                    carried,
+                )),
+                (Ok(false), _) => {}
+                (Err(error), _) => {
+                    app.set_sync_status(UiMessage::detail("Could not export backup: {}", error))
+                }
+            }
+        });
+    }
+}
+
 #[cfg(desktop)]
 async fn pick_database_snapshot_path(title: String) -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()
@@ -1316,155 +1523,133 @@ pub(super) fn register_data_management_callbacks(
         }
     });
 
-    let app_weak = app.as_weak();
-    let state_for_backup = Rc::clone(state);
-    let runtime_for_backup = runtime.clone();
-    let documents_for_backup = documents.clone();
-    let paths_for_backup = paths.clone();
-    let exporting_backup = Rc::new(Cell::new(false));
-    app.on_export_account_backup(move || {
-        let Some(app) = app_weak.upgrade() else {
-            return;
-        };
+    let backup_export = BackupExport {
+        app: app.as_weak(),
+        state: Rc::clone(state),
+        runtime: runtime.clone(),
+        documents: documents.clone(),
+        temp_dir: paths.temp_dir(),
         // The dialog does not block the window; a second click while it is
         // open would start a second export.
-        if exporting_backup.get() {
+        exporting: Rc::new(Cell::new(false)),
+    };
+    let export = backup_export.clone();
+    app.on_export_account_backup(move || {
+        let Some(app) = export.app.upgrade() else {
             return;
-        }
-        let (core, configs) = {
-            let state = state_for_backup.borrow();
-            (state.core.clone(), state.account_configs.clone())
         };
-        if configs.is_empty() {
-            app.set_sync_status(UiMessage::plain(
-                "Connect an account before creating a backup.",
-            ));
+        if export.exporting.get() {
             return;
         }
-        let preferences = core
-            .as_ref()
-            .and_then(|core| runtime_for_backup.block_on(core.load_settings()).ok())
-            .map(|settings| {
-                let mail_profiles = settings
-                    .mail_profiles
-                    .iter()
-                    .map(|profile| PortableMailProfile {
-                        name: profile.name.clone(),
-                        color: profile.color.clone(),
-                        account_emails: configs
-                            .iter()
-                            .filter(|account| profile.account_ids.contains(&account.id))
-                            .map(|account| account.email.clone())
-                            .collect(),
-                    })
-                    .collect::<Vec<_>>();
-                let account_colors = configs
-                    .iter()
-                    .filter_map(|account| {
-                        settings
-                            .account_colors
-                            .get(&account.id.to_string())
-                            .map(|color| (account.email.clone(), color.clone()))
-                    })
-                    .collect::<HashMap<_, _>>();
-                serde_json::json!({
-                    "theme": settings.theme,
-                    "messageAppearance": settings.message_appearance,
-                    "reduceMotion": settings.reduce_motion,
-                    "interfaceTextSize": settings.interface_text_size,
-                    "readReceipts": settings.read_receipts,
-                    "emptyTrashAfterDays": settings.empty_trash_after_days,
-                    "emptyJunkAfterDays": settings.empty_junk_after_days,
-                    "showAvatars": settings.show_avatars,
-                    "showTabs": settings.show_tabs,
-                    "conversationView": settings.conversation_view,
-                    "keepMessagesOpen": settings.keep_messages_open,
-                    "workspaceLayout": settings.workspace_layout,
-                    "workspaceListPaneWidth": settings.workspace_list_pane_width,
-                    "monochromeSidebarIcons": settings.monochrome_sidebar_icons,
-                    "sidebarViews": settings.sidebar_views,
-                    "appIcon": settings.app_icon,
-                    "language": settings.language,
-                    "timeFormat": settings.time_format,
-                    "firstWeekday": settings.first_weekday,
-                    "loadRemoteImages": settings.load_remote_images,
-                    "removeLinkTracking": settings.remove_link_tracking,
-                    "markRead": settings.mark_read.as_str(),
-                    "singleKeyShortcuts": settings.single_key_shortcuts,
-                    "keyboardShortcuts": settings.keyboard_shortcuts,
-                    "collectOutgoingContacts": settings.collect_outgoing_contacts,
-                    "collectIncomingContacts": settings.collect_incoming_contacts,
-                    "contactSuggestAllAccounts": settings.contact_suggest_all_accounts,
-                    "suggestLearnedContacts": settings.suggest_learned_contacts,
-                    "spellingEnabled": settings.spelling_enabled,
-                    "spellingLanguages": settings.spelling_languages,
-                    // The services' keys stay in the system's credential store.
-                    "translation": settings.translation,
-                    "ai": settings.ai,
-                    "notificationsEnabled": settings.notifications_enabled,
-                    "notificationScope": settings.notification_scope,
-                    "notificationOpenInWindow": settings.notification_open_in_window,
-                    "soundEnabled": settings.sound_enabled,
-                    "syncIntervalMinutes": settings.sync_interval_minutes,
-                    "showTrayIcon": settings.background.show_tray_icon,
-                    "keepRunningOnClose": settings.background.keep_running_on_close,
-                    "startInBackground": settings.background.start_in_background,
-                    "windowFrame": settings.window_frame,
-                    "showAccountMarkers": settings.show_account_badges,
-                    "accountColors": account_colors,
-                    "mailProfiles": mail_profiles
-                })
-            })
-            .unwrap_or_else(|| serde_json::json!({}));
-        let accounts = configs
-            .iter()
-            .map(PortableAccountConfig::from)
-            .collect::<Vec<_>>();
-        let backup = serde_json::json!({
-            "format": account_backup::FORMAT,
-            "version": account_backup::VERSION,
-            "createdAt": Utc::now().to_rfc3339(),
-            "includesCredentials": false,
-            "accounts": accounts,
-            "preferences": preferences
-        });
-        let bytes = match serde_json::to_vec_pretty(&backup) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                app.set_sync_status(UiMessage::detail("Could not export backup: {}", error));
+        if app.global::<BackupPassphrase>().get_include_sign_ins() {
+            if export.state.borrow().account_configs.is_empty() {
+                app.set_sync_status(UiMessage::plain(
+                    "Connect an account before creating a backup.",
+                ));
                 return;
             }
+            let passphrase = app.global::<BackupPassphrase>();
+            passphrase.set_problem("".into());
+            passphrase.set_busy(false);
+            passphrase.set_dialog("export".into());
+            return;
+        }
+        let Some((_, accounts, preferences)) = export.contents(&app) else {
+            return;
         };
-        let name = format!(
-            "flectar-mail-backup-{}.json",
-            Local::now().format("%Y-%m-%d")
-        );
-        let dialog = backup_dialog(&app, UiMessage::plain("Export Flectar Mail account backup"));
-        let request = documents::export_bytes(
-            documents_for_backup.clone(),
-            paths_for_backup.temp_dir(),
-            bytes,
-            name,
-            dialog,
-        );
+        let document =
+            backup_document(accounts, preferences, Utc::now().to_rfc3339(), None);
+        export.save(&app, document, None);
+    });
+
+    let export = backup_export.clone();
+    app.global::<BackupPassphrase>()
+        .on_export_confirmed(move |first, second| {
+            let Some(app) = export.app.upgrade() else {
+                return;
+            };
+            let dialog = app.global::<BackupPassphrase>();
+            if dialog.get_busy() || export.exporting.get() {
+                return;
+            }
+            if let Some(problem) = passphrase_problem(&first, &second) {
+                dialog.set_problem(translated(&app, &problem));
+                return;
+            }
+            let Some((core, accounts, preferences)) = export.contents(&app) else {
+                dialog.set_dialog("".into());
+                return;
+            };
+            let Some(core) = core else {
+                dialog.set_dialog("".into());
+                app.set_sync_status(UiMessage::detail(
+                    "Could not export backup: {}",
+                    "local data storage is unavailable",
+                ));
+                return;
+            };
+            let passphrase = Zeroizing::new(first.to_string());
+            dialog.set_busy(true);
+            export.exporting.set(true);
+            let sealing: documents::DocumentFuture<(SealedSecrets, usize)> =
+                Box::pin(async move {
+                    let secrets = core
+                        .portable_secrets()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let carried = secrets.accounts.len();
+                    let plain = Zeroizing::new(
+                        serde_json::to_vec(&secrets).map_err(|error| error.to_string())?,
+                    );
+                    drop(secrets);
+                    // Argon2 takes a moment and 64 MiB; keep it off the
+                    // runtime's workers.
+                    let sealed = tokio::task::spawn_blocking(move || {
+                        seal(&plain, &passphrase, BACKUP_SEAL_CONTEXT)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| format!("{error:?}"))?;
+                    Ok((sealed, carried))
+                });
+            let export = export.clone();
+            documents::run_request(&export.runtime.clone(), sealing, move |result| {
+                export.exporting.set(false);
+                let Some(app) = export.app.upgrade() else {
+                    return;
+                };
+                let dialog = app.global::<BackupPassphrase>();
+                dialog.set_busy(false);
+                dialog.set_dialog("".into());
+                match result {
+                    Ok((sealed, carried)) => {
+                        let document = backup_document(
+                            accounts,
+                            preferences,
+                            Utc::now().to_rfc3339(),
+                            Some(sealed),
+                        );
+                        export.save(&app, document, Some(carried));
+                    }
+                    Err(error) => {
+                        app.set_sync_status(UiMessage::detail("Could not export backup: {}", error))
+                    }
+                }
+            });
+        });
+
+    app.global::<BackupPassphrase>().on_cancelled({
         let app_weak = app.as_weak();
-        let exporting = Rc::clone(&exporting_backup);
-        exporting.set(true);
-        documents::run_request(&runtime_for_backup, request, move |result| {
-            exporting.set(false);
+        move || {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            match result {
-                Ok(true) => app.set_sync_status(UiMessage::plain(
-                    "Backup exported. Passwords and OAuth tokens were not included.",
-                )),
-                Ok(false) => {}
-                Err(error) => {
-                    app.set_sync_status(UiMessage::detail("Could not export backup: {}", error))
-                }
+            let dialog = app.global::<BackupPassphrase>();
+            if !dialog.get_busy() {
+                dialog.set_problem("".into());
+                dialog.set_dialog("".into());
             }
-        });
+        }
     });
 
     // Snapshots and mail exports take turns in one staging root on mobile.
@@ -2242,5 +2427,106 @@ mod tests {
         // Headers alone push an archive of a store at the limit past it.
         assert!(archive_directory(&snapshot, &archive, 64).is_err());
         archive_directory(&snapshot, &archive, 4096).unwrap();
+    }
+
+    fn sealed_for_test() -> SealedSecrets {
+        use flectar_mail_core::accounts::sealed_backup::{KdfParams, seal_with};
+        let cheap = KdfParams {
+            memory_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+        };
+        seal_with(b"{}", "a long passphrase", BACKUP_SEAL_CONTEXT, cheap).unwrap()
+    }
+
+    #[test]
+    fn a_plain_backup_is_what_it_always_was() {
+        let document = backup_document(
+            Vec::new(),
+            serde_json::json!({"theme": "dark"}),
+            "2026-12-20T10:00:00+00:00".into(),
+            None,
+        );
+
+        let keys = document
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            keys,
+            [
+                "accounts",
+                "createdAt",
+                "format",
+                "includesCredentials",
+                "preferences",
+                "version"
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(document["format"], account_backup::FORMAT);
+        assert_eq!(document["version"], account_backup::VERSION);
+        assert_eq!(document["createdAt"], "2026-12-20T10:00:00+00:00");
+        assert_eq!(document["includesCredentials"], false);
+        assert_eq!(document["preferences"]["theme"], "dark");
+    }
+
+    #[test]
+    fn a_backup_with_sign_ins_says_so() {
+        let document = backup_document(
+            Vec::new(),
+            serde_json::json!({}),
+            "2026-12-20T10:00:00+00:00".into(),
+            Some(sealed_for_test()),
+        );
+
+        assert_eq!(document["includesCredentials"], true);
+        assert_eq!(document["credentials"]["kdf"], "argon2id");
+        assert_eq!(document["credentials"]["cipher"], "xchacha20poly1305");
+    }
+
+    #[test]
+    fn a_backup_with_sign_ins_is_named_for_it() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+
+        assert_eq!(
+            backup_file_name(date, true),
+            "flectar-mail-backup-2026-12-20-sign-ins.json"
+        );
+        assert_eq!(
+            backup_file_name(date, false),
+            "flectar-mail-backup-2026-12-20.json"
+        );
+    }
+
+    #[test]
+    fn a_short_passphrase_is_refused() {
+        let eleven = "abcdefghijk";
+        assert_eq!(
+            passphrase_problem(eleven, eleven).map(|message| message.english()),
+            Some("Use at least 12 characters.".to_owned())
+        );
+        let twelve = "abcdefghijkl";
+        assert_eq!(passphrase_problem(twelve, twelve), None);
+        // Counted in characters, not bytes: 12 accented letters are enough
+        // and 11 are not, though each takes two or three bytes.
+        let vietnamese = "mậtkhẩuđủdàị";
+        assert_eq!(vietnamese.chars().count(), 12);
+        assert_eq!(passphrase_problem(vietnamese, vietnamese), None);
+        let short = "mậtkhẩuđủdà";
+        assert!(short.len() >= 12);
+        assert!(passphrase_problem(short, short).is_some());
+    }
+
+    #[test]
+    fn passphrases_must_match() {
+        assert_eq!(
+            passphrase_problem("correct horse battery", "correct horse batterY")
+                .map(|message| message.english()),
+            Some("The passphrases don't match.".to_owned())
+        );
     }
 }

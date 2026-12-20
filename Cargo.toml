@@ -216,6 +216,8 @@ tracing.workspace = true
 unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
 url = "2"
 webbrowser = "1.2"
+# Wipes a backup passphrase and the secrets it seals once they are used (dev-jk).
+zeroize = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [

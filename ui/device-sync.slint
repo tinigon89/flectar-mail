@@ -921,7 +921,7 @@ export component SyncSettingsPage inherits VerticalBox {
 }
 
 // A modal panel over the settings dialog, like ConfirmationDialog.
-component SyncModal inherits Rectangle {
+export component SyncModal inherits Rectangle {
     in property <bool> open;
     in property <string> title;
     in property <color> surface;

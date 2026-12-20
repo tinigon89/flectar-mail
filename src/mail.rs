@@ -740,6 +740,12 @@ impl CoreMailSource {
         Arc::clone(&self.core)
     }
 
+    /// Account backups that carry passwords and sign-ins call the core
+    /// directly (dev-jk).
+    pub(crate) fn backup_core(&self) -> Arc<Core> {
+        Arc::clone(&self.core)
+    }
+
     /// A way to say accounts changed outside this window, which doesn't keep
     /// the core alive.
     pub(crate) fn account_change_notice(&self) -> AccountChangeNotice {

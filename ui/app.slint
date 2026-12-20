@@ -24,6 +24,7 @@ export { Ai, AiPromptRow } from "ai.slint";
 export { AiSummary } from "ai-summary.slint";
 export { Network, AccountProxyRow } from "network.slint";
 export { LinkServices, LinkServiceRow } from "link-services.slint";
+export { BackupPassphrase } from "dialogs/backup-passphrase-dialog.slint";
 export { RendererSettings } from "renderer-settings.slint";
 export { WindowChrome } from "window-chrome.slint";
 export { AppIcon, AppIconVariant } from "app-icon.slint";
@@ -116,6 +117,7 @@ import { WhenDialog, WhenUi } from "dialogs/when-dialog.slint";
 import { ConfirmationDialog } from "components/confirmation-dialog.slint";
 import { SettingsDialog } from "dialogs/settings-dialog.slint";
 import { AccountImport, ImportDialog } from "dialogs/import-dialog.slint";
+import { BackupPassphrase, BackupPassphraseDialog } from "dialogs/backup-passphrase-dialog.slint";
 export { LocalMailUi } from "local-mail.slint";
 export { SyncUi, SyncDeviceRow } from "device-sync.slint";
 export { SavedSearchUi } from "saved-searches.slint";
@@ -722,6 +724,9 @@ export global I18n {
         if (key == "Choose where to export the database snapshot") { return @tr("Choose where to export the database snapshot"); }
         if (key == "Backup exported. Passwords and OAuth tokens were not included.") { return @tr("Backup exported. Passwords and OAuth tokens were not included."); }
         if (key == "Could not export backup: {}") { return @tr("Could not export backup: {}", argument); }
+        if (key == "Backup exported with passwords and sign-ins for {} accounts.") { return @tr("Backup exported with passwords and sign-ins for {} accounts.", argument); }
+        if (key == "Use at least 12 characters.") { return @tr("Use at least 12 characters."); }
+        if (key == "The passphrases don't match.") { return @tr("The passphrases don't match."); }
         if (key == "Local data storage is unavailable. Retry startup.") { return @tr("Local data storage is unavailable. Retry startup."); }
         if (key == "Creating verified database snapshot…") { return @tr("Creating verified database snapshot…"); }
         if (key == "All local Flectar Mail data was deleted.") { return @tr("All local Flectar Mail data was deleted."); }
@@ -1993,6 +1998,7 @@ export component AppWindow inherits Window {
         || AutoReplies.question-open
         || ExchangeSetup.question-open
         || AccountImport.open
+        || BackupPassphrase.dialog != ""
         || MovePickerUi.open
         || WhenUi.open
         || SavedSearchUi.stage != ""
@@ -2212,6 +2218,9 @@ export component AppWindow inherits Window {
         if navigating && root.store-damage-shown { return "store-damage"; }
         // The import dialog covers everything; accounts being written cannot
         // be abandoned, so back waits for that step to finish.
+        // The backup passphrase lies over the import dialog and Settings,
+        // and closes as Escape closes it.
+        if BackupPassphrase.dialog != "" { return "question"; }
         if AccountImport.open { return "import"; }
         if MailAttachments.open { return "attachments"; }
         if root.active_view == "files" {
@@ -3595,6 +3604,20 @@ export component AppWindow inherits Window {
             root.open-settings();
         }
         show-mail => { root.active_view = "mail"; }
+    }
+
+    // Over the settings and the import dialog that open it.
+    if BackupPassphrase.dialog != "" : BackupPassphraseDialog {
+        x: root.content-x;
+        y: root.content-y;
+        width: root.content-width;
+        height: root.content-height;
+        z: 15600;
+        compact: root.compact-layout;
+        surface: root.surface;
+        panel-border-color: root.border;
+        title-color: root.title-color;
+        body-text: root.body-text;
     }
 
     if MovePickerUi.open : MoveDialog {

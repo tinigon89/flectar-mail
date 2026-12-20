@@ -1,0 +1,110 @@
+// The passphrase that seals, or opens, the passwords and sign-ins an account
+// backup carries (dev-jk).
+import { Button } from "../components/button.slint";
+import { LineEdit } from "../components/controls.slint";
+import { SyncModal } from "../device-sync.slint";
+import { LayoutMetrics } from "../design-system.slint";
+import { TypeScale } from "../typography.slint";
+
+export global BackupPassphrase {
+    // The "Include passwords and sign-ins" choice in Settings, off at first.
+    in-out property <bool> include-sign-ins;
+    // "" when closed, "export" choosing a passphrase, "import" opening a
+    // backup with one.
+    in-out property <string> dialog;
+    // Why the passphrase was refused, worded by the app; empty when it wasn't.
+    in-out property <string> problem;
+    // Sealing or opening takes a moment; the buttons wait for it.
+    in-out property <bool> busy;
+    callback export-confirmed(passphrase: string, repeated: string);
+    callback restore(passphrase: string);
+    callback restore-without-sign-ins();
+    callback cancelled();
+}
+
+export component BackupPassphraseDialog inherits SyncModal {
+    in property <color> body-text;
+
+    private property <bool> exporting: BackupPassphrase.dialog == "export";
+    private property <string> first;
+    private property <string> second;
+
+    function confirm() {
+        if BackupPassphrase.busy || root.first == "" {
+            return;
+        }
+        if root.exporting {
+            BackupPassphrase.export-confirmed(root.first, root.second);
+        } else {
+            BackupPassphrase.restore(root.first);
+        }
+    }
+
+    open: BackupPassphrase.dialog != "";
+    title: root.exporting ? @tr("Protect the backup with a passphrase") : @tr("Enter the backup's passphrase");
+    panel-width: 460px;
+    dismissed => {
+        if !BackupPassphrase.busy {
+            BackupPassphrase.cancelled();
+        }
+    }
+
+    Text {
+        text: root.exporting
+            ? @tr("The backup will carry your passwords and sign-ins, sealed with this passphrase. Anyone with the file and the passphrase can read your mail. A forgotten passphrase can't be recovered.")
+            : @tr("This backup carries passwords and sign-ins. Enter the passphrase it was exported with, or restore it without them and sign in again.");
+        color: root.body-text;
+        font-size: TypeScale.secondary;
+        wrap: word-wrap;
+    }
+    LineEdit {
+        height: root.compact ? LayoutMetrics.touch-target : LayoutMetrics.medium-control-height;
+        input-type: password;
+        input-label: @tr("Passphrase");
+        enabled: !BackupPassphrase.busy;
+        text <=> root.first;
+        edited => { BackupPassphrase.problem = ""; }
+        accepted => { root.confirm(); }
+    }
+    if root.exporting : LineEdit {
+        height: root.compact ? LayoutMetrics.touch-target : LayoutMetrics.medium-control-height;
+        input-type: password;
+        input-label: @tr("Repeat the passphrase");
+        enabled: !BackupPassphrase.busy;
+        text <=> root.second;
+        edited => { BackupPassphrase.problem = ""; }
+        accepted => { root.confirm(); }
+    }
+    if BackupPassphrase.problem != "" : Text {
+        text: BackupPassphrase.problem;
+        color: root.body-text;
+        font-size: TypeScale.secondary;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button {
+            width: max(100px, self.content-width);
+            height: LayoutMetrics.small-control-height;
+            text: @tr("Cancel");
+            enabled: !BackupPassphrase.busy;
+            clicked => { BackupPassphrase.cancelled(); }
+        }
+        if !root.exporting : Button {
+            width: max(120px, self.content-width);
+            height: LayoutMetrics.small-control-height;
+            text: @tr("Restore without sign-ins");
+            enabled: !BackupPassphrase.busy;
+            clicked => { BackupPassphrase.restore-without-sign-ins(); }
+        }
+        Button {
+            width: max(110px, self.content-width);
+            height: LayoutMetrics.small-control-height;
+            text: root.exporting ? @tr("Export") : @tr("Restore");
+            primary: true;
+            enabled: !BackupPassphrase.busy && root.first != "";
+            clicked => { root.confirm(); }
+        }
+    }
+}
