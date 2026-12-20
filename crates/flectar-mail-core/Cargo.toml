@@ -92,6 +92,11 @@ flectar-mail-sync-client = { git = "https://github.com/flectar/mail-sync-client"
 flectar-mail-sync-crypto = { git = "https://github.com/flectar/mail-sync-client", rev = "f09489df8b9c7c870e95a0421ec1818d0ff1eaf6" }
 # Names this device in the list of synced devices.
 hostname = "0.4"
+# Account backups that carry passwords and sign-ins, sealed under a
+# passphrase (dev-jk). The AEAD and zeroize are the versions sync links.
+argon2 = "0.5"
+chacha20poly1305 = "0.11"
+zeroize = "1"
 
 # misc
 ammonia = "4.2.6"

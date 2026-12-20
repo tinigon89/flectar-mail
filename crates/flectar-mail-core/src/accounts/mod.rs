@@ -2,6 +2,7 @@ pub mod autoconfig;
 pub mod backup;
 pub mod credentials;
 pub mod providers;
+pub mod sealed_backup;
 
 /// The form every spelling of a mailbox's address shares, for telling whether
 /// two addresses belong to the same account. Addresses compare without ASCII
