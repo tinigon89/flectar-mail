@@ -94,7 +94,7 @@ impl Kind {
         }
     }
 
-    fn slot(self) -> Slot {
+    pub(crate) fn slot(self) -> Slot {
         match self {
             Self::Password => Slot::Password,
             Self::Oauth => Slot::OAuthBundle,
@@ -142,7 +142,7 @@ fn works_on(kind: Kind, family: &str, provider: Provider, here: &str) -> bool {
 
 /// What the account shares, if anything: its password, or its sign-in with
 /// a provider whose sign-ins may be used from several devices.
-fn kind_for(auth: AuthKind, provider: Provider) -> Option<Kind> {
+pub(crate) fn kind_for(auth: AuthKind, provider: Provider) -> Option<Kind> {
     match (auth, provider) {
         (AuthKind::Password, _) => Some(Kind::Password),
         (AuthKind::Oauth2, Provider::Gmail | Provider::Microsoft) => Some(Kind::Oauth),
@@ -152,7 +152,7 @@ fn kind_for(auth: AuthKind, provider: Provider) -> Option<Kind> {
 
 /// Whether `secret`, stored in the credential store slot of `kind`, works on
 /// another device at all.
-fn travels(kind: Kind, secret: &str) -> bool {
+pub(crate) fn travels(kind: Kind, secret: &str) -> bool {
     kind == Kind::Password || !crate::oauth::tokens::is_platform_managed(secret)
 }
 

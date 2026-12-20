@@ -15,7 +15,7 @@ mod collections;
 pub(crate) use collections::synced_settings_changed;
 mod merge;
 mod scheduled;
-mod sign_ins;
+pub(crate) mod sign_ins;
 mod store;
 
 use crate::Core;

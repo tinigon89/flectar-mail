@@ -1,6 +1,7 @@
 pub mod autoconfig;
 pub mod backup;
 pub mod credentials;
+pub mod portable_secrets;
 pub mod providers;
 pub mod sealed_backup;
 
