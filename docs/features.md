@@ -1653,8 +1653,14 @@ has been imported there, since mail kept only on a phone is easily lost.
 Settings → Storage shows how much space mail, attachments, offline files, and
 databases use on the device. From the same page, you can export verified database
 snapshots or transfer connected-account setup and preferences through a backup.
-Passwords and OAuth tokens stay in the system keyring, so a restored device asks
-you to sign in again.
+Passwords and OAuth tokens normally stay in the system keyring, so a restored
+device asks you to sign in again. To carry them, turn on "Include passwords and
+sign-ins" before exporting: the backup then also holds account passwords, Gmail
+and Outlook sign-ins, SMTP passwords, and AI and translation keys, sealed with a
+passphrase of at least 12 characters (Argon2id and XChaCha20-Poly1305). Restoring
+it asks for the passphrase, or restores without them, and puts them only into
+accounts that still need a sign-in. Sign-ins with other OAuth providers stay
+behind, and phones restore such a backup without them.
 
 POP3 accounts download mail to this device and leave it on the server unless
 you choose otherwise: each account can remove mail from the server after 7, 14,
