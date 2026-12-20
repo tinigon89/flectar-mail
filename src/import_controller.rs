@@ -9,7 +9,11 @@
 //! earlier opening never replaces the current one.
 
 use super::*;
-use crate::data_controller::{format_storage_size, restore_account_backup};
+use crate::data_controller::{
+    BACKUP_SEAL_CONTEXT, format_storage_size, restore_account_backup, sealed_credentials,
+};
+use flectar_mail_core::accounts::portable_secrets::PortableSecrets;
+use flectar_mail_core::accounts::sealed_backup::{SealError, SealedSecrets, open};
 use flectar_mail_core::mail_import::{
     self, ChosenFile, Destination, FolderKind, MailImportProgress, MailImportRequest, MailSource,
     SourceFolder,
@@ -20,6 +24,7 @@ use flectar_mail_core::migration::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 /// Reads one selected source on a blocking worker.
 type SourceReader = Box<dyn FnOnce() -> Result<Source, SourceError> + Send>;
@@ -56,6 +61,14 @@ struct ImportSession {
     opening: u64,
     /// A file or folder picker is open; a second one must not start.
     picking: bool,
+    /// A backup with sealed passwords and sign-ins, waiting for its
+    /// passphrase. Nothing of it is restored yet.
+    pending_backup: Option<PendingBackup>,
+}
+
+struct PendingBackup {
+    bytes: Vec<u8>,
+    sealed: SealedSecrets,
 }
 
 impl ImportSession {
@@ -74,6 +87,7 @@ impl ImportSession {
         self.rows.clear();
         self.own_addresses.clear();
         self.documents.clear();
+        self.pending_backup = None;
     }
 
     fn selected_drafts(&self) -> Vec<migration::AccountDraft> {
@@ -815,6 +829,10 @@ fn clear_results(app: &AppWindow) {
     ui.set_imported(0);
     ui.set_already_present(0);
     ui.set_restored_preferences(false);
+    ui.set_sign_in_results(false);
+    ui.set_signed_in(0);
+    ui.set_needs_sign_in(0);
+    ui.set_sign_ins_left_behind(false);
     ui.set_failures(ModelRc::default());
     ui.set_mail_results(false);
     ui.set_mail_imported(0);
@@ -868,6 +886,71 @@ fn source_label(files: &[ChosenFile]) -> String {
             .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// Restores a Flectar backup and shows the result. `secrets`, opened from
+/// it, then go into the restored accounts that need them; `left_behind` says
+/// the backup carried some this device did not take.
+fn restore_backup(
+    app: &AppWindow,
+    bytes: &[u8],
+    state: &Rc<RefCell<InboxState>>,
+    runtime: &tokio::runtime::Handle,
+    secrets: Option<PortableSecrets>,
+    left_behind: bool,
+) {
+    let Some(core) = state.borrow().core.clone() else {
+        return show_storage_unavailable(app);
+    };
+    let restore = match restore_account_backup(app, bytes, &core, state, runtime) {
+        Ok(restore) => restore,
+        Err(error) => {
+            // A failure part way may still have added accounts; show
+            // whatever exists now.
+            refresh_accounts(app, &core, state, runtime);
+            return show_error(app, "restore-failed", error);
+        }
+    };
+    let ui = app.global::<AccountImport>();
+    clear_results(app);
+    ui.set_account_results(true);
+    ui.set_imported(restore.imported as i32);
+    ui.set_already_present(restore.already_present as i32);
+    ui.set_restored_preferences(restore.preferences);
+    ui.set_sign_ins_left_behind(left_behind);
+    let Some(secrets) = secrets else {
+        ui.set_stage("done".into());
+        return;
+    };
+    // Credential stores can be slow; the dialog shows progress meanwhile.
+    ui.set_stage("importing".into());
+    let backup_core = core.backup_core();
+    let installing: documents::DocumentFuture<_> = Box::pin(async move {
+        backup_core
+            .install_portable_secrets(&secrets, &restore.emails, restore.preferences)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    let app_weak = app.as_weak();
+    let state = Rc::clone(state);
+    let runtime_for_refresh = runtime.clone();
+    documents::run_request(runtime, installing, move |result| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        // Accounts that signed in now sync, and say so in the list.
+        refresh_accounts(&app, &core, &state, &runtime_for_refresh);
+        match result {
+            Ok(report) => {
+                let ui = app.global::<AccountImport>();
+                ui.set_sign_in_results(true);
+                ui.set_signed_in(report.signed_in as i32);
+                ui.set_needs_sign_in(report.needs_sign_in as i32);
+                ui.set_stage("done".into());
+            }
+            Err(error) => show_error(&app, "restore-failed", error),
+        }
+    });
 }
 
 pub(super) fn register_import_callbacks(
@@ -962,30 +1045,29 @@ pub(super) fn register_import_callbacks(
                     let ui = app.global::<AccountImport>();
                     match inspected {
                         Inspected::Backup(bytes) => {
-                            let Some(core) = state.borrow().core.clone() else {
-                                return show_storage_unavailable(&app);
+                            let sealed = match sealed_credentials(&bytes) {
+                                Ok(sealed) => sealed,
+                                Err(error) => return show_error(&app, "restore-failed", error),
                             };
-                            match restore_account_backup(
-                                &app,
-                                &bytes,
-                                &core,
-                                &state,
-                                &runtime_for_restore,
-                            ) {
-                                Ok(restore) => {
-                                    clear_results(&app);
-                                    ui.set_account_results(true);
-                                    ui.set_imported(restore.imported as i32);
-                                    ui.set_already_present(restore.already_present as i32);
-                                    ui.set_restored_preferences(restore.preferences);
-                                    ui.set_stage("done".into());
+                            match sealed {
+                                // A phone restores without them for now.
+                                Some(sealed) if cfg!(desktop) => {
+                                    session.borrow_mut().pending_backup =
+                                        Some(PendingBackup { bytes, sealed });
+                                    ui.set_stage("passphrase".into());
+                                    let dialog = app.global::<BackupPassphrase>();
+                                    dialog.set_problem("".into());
+                                    dialog.set_busy(false);
+                                    dialog.set_dialog("import".into());
                                 }
-                                Err(error) => {
-                                    // A failure part way may still have added
-                                    // accounts; show whatever exists now.
-                                    refresh_accounts(&app, &core, &state, &runtime_for_restore);
-                                    show_error(&app, "restore-failed", error);
-                                }
+                                sealed => restore_backup(
+                                    &app,
+                                    &bytes,
+                                    &state,
+                                    &runtime_for_restore,
+                                    None,
+                                    sealed.is_some(),
+                                ),
                             }
                         }
                         Inspected::Plans {
@@ -1526,6 +1608,100 @@ pub(super) fn register_import_callbacks(
         ui.set_stage("choose".into());
     });
 
+    // The passphrase of a backup that carries passwords and sign-ins. It is
+    // opened off the UI thread; a wrong one leaves everything as it was.
+    let app_weak = app.as_weak();
+    let restore_session = Rc::clone(&session);
+    let restore_state = Rc::clone(state);
+    let restore_runtime = runtime.clone();
+    app.global::<BackupPassphrase>().on_restore(move |passphrase| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let dialog = app.global::<BackupPassphrase>();
+        if dialog.get_busy() || passphrase.is_empty() {
+            return;
+        }
+        let (generation, sealed) = {
+            let session = restore_session.borrow();
+            let Some(pending) = &session.pending_backup else {
+                return;
+            };
+            (session.generation, pending.sealed.clone())
+        };
+        let passphrase = Zeroizing::new(passphrase.to_string());
+        dialog.set_busy(true);
+        let opening: documents::DocumentFuture<Result<PortableSecrets, SealError>> =
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let plain = open(&sealed, &passphrase, BACKUP_SEAL_CONTEXT)?;
+                    serde_json::from_slice::<PortableSecrets>(&plain)
+                        .map_err(|_| SealError::Damaged)
+                })
+                .await
+                .map_err(|error| error.to_string())
+            });
+        let app_weak = app.as_weak();
+        let session = Rc::clone(&restore_session);
+        let state = Rc::clone(&restore_state);
+        let runtime = restore_runtime.clone();
+        documents::run_request(&restore_runtime, opening, move |result| {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let dialog = app.global::<BackupPassphrase>();
+            dialog.set_busy(false);
+            if session.borrow().generation != generation {
+                return;
+            }
+            if matches!(result, Ok(Err(SealError::WrongPassphrase))) {
+                dialog.set_problem(translated(
+                    &app,
+                    &UiMessage::plain("Wrong passphrase, or the file was changed."),
+                ));
+                return;
+            }
+            dialog.set_problem("".into());
+            dialog.set_dialog("".into());
+            let Some(pending) = session.borrow_mut().pending_backup.take() else {
+                return;
+            };
+            match result {
+                Ok(Ok(secrets)) => {
+                    restore_backup(&app, &pending.bytes, &state, &runtime, Some(secrets), false)
+                }
+                // Says what went wrong, never what the secrets are.
+                Ok(Err(error)) => show_error(
+                    &app,
+                    "restore-failed",
+                    format!("this backup's passwords and sign-ins could not be opened ({error:?})"),
+                ),
+                Err(error) => show_error(&app, "restore-failed", error),
+            }
+        });
+    });
+
+    let app_weak = app.as_weak();
+    let plain_session = Rc::clone(&session);
+    let plain_state = Rc::clone(state);
+    let plain_runtime = runtime.clone();
+    app.global::<BackupPassphrase>()
+        .on_restore_without_sign_ins(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let dialog = app.global::<BackupPassphrase>();
+            if dialog.get_busy() {
+                return;
+            }
+            dialog.set_problem("".into());
+            dialog.set_dialog("".into());
+            let Some(pending) = plain_session.borrow_mut().pending_backup.take() else {
+                return;
+            };
+            restore_backup(&app, &pending.bytes, &plain_state, &plain_runtime, None, false);
+        });
+
     let app_weak = app.as_weak();
     let close_session = Rc::clone(&session);
     app.global::<AccountImport>().on_close(move || {
@@ -1539,6 +1715,13 @@ pub(super) fn register_import_callbacks(
             opening: session.opening + 1,
             ..ImportSession::default()
         };
+        // The passphrase asked for belongs to this opening.
+        let dialog = app.global::<BackupPassphrase>();
+        if dialog.get_dialog() == "import" {
+            dialog.set_busy(false);
+            dialog.set_problem("".into());
+            dialog.set_dialog("".into());
+        }
         let ui = app.global::<AccountImport>();
         ui.set_open(false);
         ui.set_in_background(false);

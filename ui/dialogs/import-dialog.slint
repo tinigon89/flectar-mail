@@ -100,6 +100,13 @@ export global AccountImport {
     in property <int> already-present;
     // A restored backup also applied its theme, language, and preferences.
     in property <bool> restored-preferences;
+    // dev-jk: a backup's sealed passwords and sign-ins went into the restored
+    // accounts that needed them, and how those accounts stand now.
+    in property <bool> sign-in-results;
+    in property <int> signed-in;
+    in property <int> needs-sign-in;
+    // The backup carried passwords and sign-ins this device did not take.
+    in property <bool> sign-ins-left-behind;
     in property <[ImportFailureRow]> failures;
     // What the import covered: accounts, mail, or both.
     in property <bool> account-results: true;
@@ -582,12 +589,13 @@ export component ImportDialog inherits Rectangle {
                 }
 
                 // Spacers center the progress message in the dialog body.
-                if AccountImport.stage == "reading" || AccountImport.stage == "importing" : VerticalLayout {
+                if AccountImport.stage == "reading" || AccountImport.stage == "importing" || AccountImport.stage == "passphrase" : VerticalLayout {
                     vertical-stretch: 1;
                     spacing: 10px;
                     Rectangle { vertical-stretch: 1; }
                     Text {
-                        text: AccountImport.stage == "reading" ? @tr("Looking for accounts and mail…")
+                        text: AccountImport.stage == "passphrase" ? @tr("This backup carries passwords and sign-ins.")
+                            : AccountImport.stage == "reading" ? @tr("Looking for accounts and mail…")
                             : AccountImport.mail-progress < 0 ? @tr("Importing accounts…")
                             : @tr("Importing mail…");
                         color: AppTheme.secondary;
@@ -747,8 +755,26 @@ export component ImportDialog inherits Rectangle {
                 if AccountImport.stage == "done" : VerticalLayout {
                     spacing: 10px;
                     vertical-stretch: 1;
-                    if AccountImport.account-results && AccountImport.imported > 0 : Text {
+                    if AccountImport.account-results && AccountImport.imported > 0 && !AccountImport.sign-in-results : Text {
                         text: @tr("Imported one account. Sign in to it to start syncing." | "Imported {n} accounts. Sign in to each one to start syncing." % AccountImport.imported);
+                        color: AppTheme.body;
+                        font-size: TypeScale.body;
+                        wrap: word-wrap;
+                    }
+                    if AccountImport.account-results && AccountImport.imported > 0 && AccountImport.sign-in-results : Text {
+                        text: @tr("Imported one account." | "Imported {n} accounts." % AccountImport.imported);
+                        color: AppTheme.body;
+                        font-size: TypeScale.body;
+                        wrap: word-wrap;
+                    }
+                    if AccountImport.sign-in-results : Text {
+                        text: @tr("{} accounts signed in, {} need you to sign in.", AccountImport.signed-in, AccountImport.needs-sign-in);
+                        color: AppTheme.body;
+                        font-size: TypeScale.body;
+                        wrap: word-wrap;
+                    }
+                    if AccountImport.sign-ins-left-behind : Text {
+                        text: @tr("Passwords and sign-ins weren't restored on this device.");
                         color: AppTheme.body;
                         font-size: TypeScale.body;
                         wrap: word-wrap;

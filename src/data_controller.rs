@@ -336,6 +336,8 @@ pub(super) struct BackupRestore {
     pub(super) already_present: usize,
     /// The backup carried preferences, which replaced the current ones.
     pub(super) preferences: bool,
+    /// The addresses of the backup's accounts, as it wrote them.
+    pub(super) emails: Vec<String>,
 }
 
 /// The preferences a backup brings back into `settings`. A backup is only a
@@ -634,13 +636,8 @@ pub(super) fn restore_account_backup(
         let Some(version) = backup.get("version").and_then(|value| value.as_u64()) else {
             return Err("this backup version is not supported".into());
         };
-        if backup
-            .get("includesCredentials")
-            .and_then(|value| value.as_bool())
-            == Some(true)
-        {
-            return Err("backups containing credentials are not accepted".into());
-        }
+        // Sealed passwords and sign-ins are opened, or left behind, before
+        // this; the accounts and preferences restore the same either way.
         let configs = account_backup::parse_accounts(
             version,
             backup
@@ -666,6 +663,10 @@ pub(super) fn restore_account_backup(
         let has_preferences = preferences.is_some();
 
         let backup_accounts = configs.len();
+        let emails = configs
+            .iter()
+            .map(|config| config.email.clone())
+            .collect::<Vec<_>>();
         let imported = runtime.block_on(core.import_account_configs(configs))?;
         if let Some(preferences) = preferences {
             runtime.block_on(
@@ -738,6 +739,7 @@ pub(super) fn restore_account_backup(
             imported,
             already_present: backup_accounts.saturating_sub(imported),
             preferences: has_preferences,
+            emails,
         };
         Ok((restore, settings, accounts, configs))
     })();
@@ -801,6 +803,36 @@ fn passphrase_problem(first: &str, second: &str) -> Option<UiMessage> {
         Some(UiMessage::plain("The passphrases don't match."))
     } else {
         None
+    }
+}
+
+/// The sealed passwords and sign-ins a backup carries, if it says it carries
+/// any. A backup that says so without them is damaged.
+fn backup_credentials(backup: &serde_json::Value) -> Result<Option<SealedSecrets>, String> {
+    if backup
+        .get("includesCredentials")
+        .and_then(|value| value.as_bool())
+        != Some(true)
+    {
+        return Ok(None);
+    }
+    backup
+        .get("credentials")
+        .cloned()
+        .and_then(|credentials| serde_json::from_value(credentials).ok())
+        .map(Some)
+        .ok_or_else(|| "this backup's passwords and sign-ins are damaged".to_owned())
+}
+
+/// [`backup_credentials`] of a backup file. A file that is not one says
+/// nothing here: restoring it says what is wrong.
+pub(super) fn sealed_credentials(bytes: &[u8]) -> Result<Option<SealedSecrets>, String> {
+    if bytes.len() as u64 > MAX_ACCOUNT_BACKUP_BYTES {
+        return Ok(None);
+    }
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(backup) => backup_credentials(&backup),
+        Err(_) => Ok(None),
     }
 }
 
@@ -1645,9 +1677,16 @@ pub(super) fn register_data_management_callbacks(
                 return;
             };
             let dialog = app.global::<BackupPassphrase>();
-            if !dialog.get_busy() {
-                dialog.set_problem("".into());
-                dialog.set_dialog("".into());
+            if dialog.get_busy() {
+                return;
+            }
+            let importing = dialog.get_dialog() == "import";
+            dialog.set_problem("".into());
+            dialog.set_dialog("".into());
+            // Nothing was restored yet: the import goes back to choosing a
+            // file, and forgets this one.
+            if importing {
+                app.global::<AccountImport>().invoke_back();
             }
         }
     });
@@ -2528,5 +2567,102 @@ mod tests {
                 .map(|message| message.english()),
             Some("The passphrases don't match.".to_owned())
         );
+    }
+
+    #[test]
+    fn an_old_backup_has_no_secrets() {
+        let backup = serde_json::json!({
+            "format": account_backup::FORMAT,
+            "version": 1,
+            "accounts": []
+        });
+
+        assert_eq!(backup_credentials(&backup), Ok(None));
+    }
+
+    #[test]
+    fn a_plain_backup_has_no_secrets() {
+        let backup = backup_document(
+            Vec::new(),
+            serde_json::json!({}),
+            "2026-12-20T10:00:00+00:00".into(),
+            None,
+        );
+
+        assert_eq!(backup_credentials(&backup), Ok(None));
+    }
+
+    #[test]
+    fn a_backup_with_secrets_gives_them() {
+        let sealed = sealed_for_test();
+        let backup = backup_document(
+            Vec::new(),
+            serde_json::json!({}),
+            "2026-12-20T10:00:00+00:00".into(),
+            Some(sealed.clone()),
+        );
+
+        assert_eq!(backup_credentials(&backup), Ok(Some(sealed)));
+    }
+
+    #[test]
+    fn a_backup_claiming_secrets_without_them_is_refused() {
+        let mut backup = backup_document(
+            Vec::new(),
+            serde_json::json!({}),
+            "2026-12-20T10:00:00+00:00".into(),
+            None,
+        );
+        backup["includesCredentials"] = serde_json::json!(true);
+        assert_eq!(
+            backup_credentials(&backup),
+            Err("this backup's passwords and sign-ins are damaged".to_owned())
+        );
+        backup["credentials"] = serde_json::json!({"kdf": "argon2id"});
+        assert_eq!(
+            backup_credentials(&backup),
+            Err("this backup's passwords and sign-ins are damaged".to_owned())
+        );
+    }
+
+    #[test]
+    fn secrets_sealed_on_export_open_on_import() {
+        use flectar_mail_core::accounts::portable_secrets::{AccountSecrets, PortableSecrets};
+        use flectar_mail_core::accounts::sealed_backup::{KdfParams, open, seal_with};
+        let secrets = PortableSecrets {
+            accounts: vec![AccountSecrets {
+                email: "a@example.org".into(),
+                secrets: [("password".to_owned(), "hunter2-hunter2".to_owned())]
+                    .into_iter()
+                    .collect(),
+            }],
+            app: [("deepl_key".to_owned(), "k".to_owned())].into_iter().collect(),
+        };
+        let cheap = KdfParams {
+            memory_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let sealed = seal_with(
+            &serde_json::to_vec(&secrets).unwrap(),
+            "a long passphrase",
+            BACKUP_SEAL_CONTEXT,
+            cheap,
+        )
+        .unwrap();
+        let file = serde_json::to_vec_pretty(&backup_document(
+            Vec::new(),
+            serde_json::json!({}),
+            "2026-12-20T10:00:00+00:00".into(),
+            Some(sealed),
+        ))
+        .unwrap();
+
+        let read: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        let sealed = backup_credentials(&read).unwrap().unwrap();
+        let plain = open(&sealed, "a long passphrase", BACKUP_SEAL_CONTEXT).unwrap();
+        let opened: PortableSecrets = serde_json::from_slice(&plain).unwrap();
+
+        assert_eq!(opened, secrets);
     }
 }
